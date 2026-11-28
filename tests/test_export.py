@@ -570,3 +570,16 @@ def test_force_keeps_a_proxy_note_with_a_byte_order_mark(environment, tmp_path):
     output.write_bytes(proxy)
     assert cli.main(["--json", "export", str(book), "--output", str(output), "--force"]) == 1
     assert output.read_bytes() == proxy
+
+
+def test_export_works_where_the_junction_tag_is_undefined(environment, tmp_path, monkeypatch):
+    # Only Windows defines the reparse tag; elsewhere every real path is not a junction.
+    monkeypatch.delattr(export_module.stat, "IO_REPARSE_TAG_MOUNT_POINT", raising=False)
+    _, book, _ = environment
+    assert not export_module._is_link(book) and not export_module._is_link(book.parent)
+    target = tmp_path / "exports"
+    (target / "img").mkdir(parents=True)
+    arguments = ["--json", "export", str(book), "--output-dir", str(target), "--context"]
+    assert cli.main(arguments) == 0
+    assert cli.main([*arguments, "--force"]) == 0
+    assert (target / "book.xlsx.md").exists() and list(target.glob("img/*/*/*/001.png"))

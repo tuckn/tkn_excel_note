@@ -101,12 +101,18 @@ def _targets(
 
 
 def _is_link(path: Path) -> bool:
+    if path.is_symlink():
+        return True
     # Path.is_junction() needs Python 3.12; the reparse tag also works on 3.11.
+    # Only Windows defines the tag, and other systems have no junctions.
+    mount_point = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", None)
+    if mount_point is None:
+        return False
     try:
         tag = getattr(path.lstat(), "st_reparse_tag", 0)
     except OSError:
         return False
-    return path.is_symlink() or tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+    return bool(tag == mount_point)
 
 
 def _within(path: Path, root: Path | None) -> bool:
