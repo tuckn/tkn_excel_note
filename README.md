@@ -24,9 +24,10 @@ tkn-excel-note export "C:\path\to\移行手順.xlsx" --context
 ```markdown
 ---
 type: ExcelExport
-schemaVersion: "1.0"
+schemaVersion: "1.1"
 title: 移行手順
 author: Example User
+lastModifiedBy: Example Editor
 sourceFileName: 移行手順.xlsx
 sourceFullPath: 'C:\path\to\移行手順.xlsx'
 sourceModified: "2026-09-30T18:20:00+09:00"
@@ -72,7 +73,7 @@ contextStatus: current
 
 | 使い方 | コマンド | 向いている用途 | 出力 |
 | --- | --- | --- | --- |
-| 書き出し | `export` | 1つのブックやフォルダを、その場で Markdown にする | 各ブックの隣の `<ファイル名>.md`（`type: ExcelExport`） |
+| 書き出し | `export` | 1つのブックやフォルダを、その場で Markdown にする | 各ブックの隣（または `--output-dir` のフォルダ）の `<ファイル名>.md`（`type: ExcelExport`） |
 | 同期 | `pull` / `push` | 決まったフォルダのブックを、ノートとして継続的に管理する | ノート用フォルダの代理ノート（`type: Excel`） |
 
 書き出しは、実行のたびに新しい Markdown を作ります。
@@ -193,7 +194,8 @@ tkn-excel-note export "C:\path\to\book.xlsx"
 `status=success` と `exported=1` が表示されれば、書き出しは成功しています。
 作成した Markdown には、次の内容が入ります。
 
-- Frontmatter：タイトル・作成者などの文書プロパティ、元ファイルのパス、元ファイルの内容のハッシュ値（`sourceSnapshotSha256`）、生成日時。
+- Frontmatter：タイトル・作成者・最終更新者（`lastModifiedBy`）などの文書プロパティ、元ファイルのパス、元ファイルの内容のハッシュ値（`sourceSnapshotSha256`）、生成日時。
+- タイトルの下に、AI の説明がなく文字の抽出だけであることを示す1行（`No AI descriptions: …`）。`--context` で書き出した場合は置きません。
 - Workbook Map：シートごとの使用範囲、値のあるセル数、テーブル・図形・画像・グラフの数。
 - Extracted Text：セル位置付きの保存値、数式、読み取れる図形の文字。数式は再計算しません。
 
@@ -201,6 +203,15 @@ tkn-excel-note export "C:\path\to\book.xlsx"
 
 ```shell
 tkn-excel-note export "C:\path\to\book.xlsx" --output "C:\path\to\notes\book.md"
+```
+
+ファイル名を既定の `<ファイル名>.md` のまま、別のフォルダに出す場合は `--output-dir` を使います。
+次の例では `C:\path\to\notes\book.xlsx.md` が作成されます。
+フォルダがなければ作成します（`--dry-run` では作成しません）。
+`--output` と `--output-dir` は同時に指定できません。
+
+```shell
+tkn-excel-note export "C:\path\to\book.xlsx" --output-dir "C:\path\to\notes"
 ```
 
 ### 3.2. AI による説明を付ける
@@ -280,6 +291,15 @@ tkn-excel-note export "C:\path\to\workbooks"
 ```
 
 フォルダを指定した場合、`--output` は使えません。
+ブックの隣に書けない場合（共有フォルダで、ほかの人が編集中など）は、`--output-dir` で出力先のフォルダを指定します。
+入力フォルダからの相対パスを保ち、`<出力先>\<サブフォルダ>\<ファイル名>.md` に作成します。
+`img/` も、出力先の各 Markdown の隣に作成します。
+
+```shell
+tkn-excel-note export "C:\path\to\workbooks" --output-dir "C:\path\to\notes" --dry-run
+tkn-excel-note export "C:\path\to\workbooks" --output-dir "C:\path\to\notes"
+```
+
 一部のブックで失敗しても、ほかのブックの出力は保存し、失敗したブックを結果の `results` に `export-error` として報告します。
 
 ### 3.6. 書き出し直す
@@ -294,6 +314,7 @@ tkn-excel-note export "C:\path\to\book.xlsx" --context --force
 置き換えは、そのブックのすべての生成が成功した後に行います。
 生成に失敗した場合や、処理中にブックか Markdown が変更された場合は、既存の Markdown を残します。
 `--force` で置き換えても、以前の `img/` の画像は削除しません。
+出力先にある代理ノート（`type: Excel`）は、`--force` を付けても置き換えません。
 
 書き出した Markdown（`type: ExcelExport`）は、`push` で Excel へ反映する対象になりません。
 Frontmatter の編集を Excel に反映したい場合は、次の同期を使います。

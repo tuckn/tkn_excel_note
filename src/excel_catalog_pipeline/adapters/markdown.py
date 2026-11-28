@@ -45,7 +45,11 @@ class NoteError(ValueError):
 
 
 def read_note(path: Path) -> ProxyNote:
-    text = path.read_text(encoding="utf-8-sig")
+    return parse_note(path, path.read_text(encoding="utf-8-sig"))
+
+
+def parse_note(path: Path, text: str) -> ProxyNote:
+    """Parse note text decoded like ``read_note``; ``path`` is used for messages only."""
     if not text.startswith("---"):
         return ProxyNote(path=path, frontmatter={}, body=text)
     match = re.match(r"\A---\s*\r?\n(.*?)\r?\n---\s*\r?\n?", text, re.DOTALL)

@@ -703,3 +703,10 @@ def test_pull_selected_workbook_and_sheet_only(setup, capsys, dry_run):
         assert note.frontmatter["contextStatus"] == "partial"
         assert [stage for stage, _ in calls] == ["sheet", "workbook"]
         assert note.frontmatter["sourceRoot"] == config.sources[0].id
+
+
+def test_context_pull_log_summary_keeps_pull_label(setup, capsys):
+    _, book, _, _ = setup
+    assert pull(book, None, "--context") == 0
+    err = capsys.readouterr().err
+    assert "AI pull: result=success" in err and "AI export:" not in err

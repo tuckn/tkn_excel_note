@@ -1220,6 +1220,7 @@ def run_context(
     include_overview: bool = False,
     storage_root: Path | None = None,
     usage_root: Path | None = None,
+    log_label: str = "AI pull",
 ) -> dict[str, Any]:
     started = time.monotonic()
     workbook = resolve_workbook(source, workbook_selector, config)
@@ -1255,7 +1256,8 @@ def run_context(
     )
     result["durationSeconds"] = round(time.monotonic() - started, 3)
     logger.info(
-        "AI pull: result=%s | duration=%.1fs | AI calls=%d | input=%s tokens | output=%s tokens",
+        "%s: result=%s | duration=%.1fs | AI calls=%d | input=%s tokens | output=%s tokens",
+        log_label,
         result["status"],
         result["durationSeconds"],
         result["usage"]["calls"],

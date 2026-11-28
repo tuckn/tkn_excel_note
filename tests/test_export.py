@@ -11,6 +11,7 @@ from tkn_genai_bridge import Profile
 
 import excel_catalog_pipeline.cli as cli
 import excel_catalog_pipeline.context as context
+import excel_catalog_pipeline.export as export_module
 import excel_catalog_pipeline.paths as paths
 from excel_catalog_pipeline.adapters.markdown import discover_notes, read_note
 from excel_catalog_pipeline.context_profiles import load_context_profile, render_context
@@ -104,7 +105,7 @@ def test_export_frontmatter_quotes_dates_versions_and_path(environment, created,
     header = _header(book.with_name(book.name + ".md"))
     lines = header.splitlines()
     path = str(book.resolve())
-    assert {"type: ExcelExport", "title: Example title", 'schemaVersion: "1.0"'} <= set(lines)
+    assert {"type: ExcelExport", "title: Example title", 'schemaVersion: "1.1"'} <= set(lines)
     # Values keep their original precision and offsets; only the quoting is fixed.
     assert f'sourceCreated: "{created}"' in lines and f'sourceModified: "{modified}"' in lines
     assert re.search(r'^generatedAt: "\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}\+00:00"$', header, re.M)
@@ -114,7 +115,7 @@ def test_export_frontmatter_quotes_dates_versions_and_path(environment, created,
     assert re.search(r'^sourceSnapshotSha256: "[0-9a-f]{64}"$', header, re.M)
     # A YAML 1.1 loader with timestamp resolution must still read plain strings.
     loaded = yaml.safe_load(header)
-    assert loaded["schemaVersion"] == "1.0" and loaded["sourceFullPath"] == path
+    assert loaded["schemaVersion"] == "1.1" and loaded["sourceFullPath"] == path
     assert (loaded["sourceCreated"], loaded["sourceModified"]) == (created, modified)
     assert isinstance(loaded["generatedAt"], str) and loaded["subject"] == ""
 
@@ -143,7 +144,7 @@ def test_context_export_quotes_added_timestamps_and_fingerprint(environment):
         assert re.search(rf'^{key}: "[^"]+\+00:00"$', header, re.M), key
     for key in ("sourceSnapshotSha256", "contextSourceFingerprint"):
         assert re.search(rf'^{key}: "[0-9a-f]{{64}}"$', header, re.M), key
-    assert 'schemaVersion: "1.0"' in header.splitlines()
+    assert 'schemaVersion: "1.1"' in header.splitlines()
     assert re.search(r"^sourceFullPath: '[^']+'$", header, re.M)
     loaded = yaml.safe_load(header)
     assert all(isinstance(loaded[key], str) for key in ("updated", "contextGeneratedAt"))
@@ -328,8 +329,6 @@ def test_push_rejects_direct_paths(arguments):
 
 
 def test_publication_failure_releases_lock_and_keeps_previous_output(environment, monkeypatch):
-    import excel_catalog_pipeline.export as export_module
-
     _, book, _ = environment
     output = book.with_name(book.name + ".md")
     output.write_text("Previous output.", encoding="utf-8")
@@ -357,3 +356,217 @@ def test_export_does_not_read_existing_sync_state(environment):
     assert cli.main(["--json", "export", str(book), "--context"]) == 0
     assert {path: path.read_bytes() for path in before} == before
     assert not (paths.state_root() / "context").exists()
+
+
+def test_output_dir_keeps_relative_paths_and_default_names(environment, tmp_path, capsys):
+    _, book, _ = environment
+    other = create_workbook(book.parent / "nested" / "other.xlsm", macro_enabled=True)
+    before = set(book.parent.rglob("*"))
+    target = tmp_path / "exports" / "deep"
+    assert cli.main(["--json", "export", str(book.parent), "--output-dir", str(target)]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["exported"] == 2
+    expected = {target / "book.xlsx.md", target / "nested" / "other.xlsm.md"}
+    assert {path for path in target.rglob("*") if path.is_file()} == expected
+    assert {item["outputPath"] for item in result["results"]} == {str(path) for path in expected}
+    assert read_note(target / "nested" / "other.xlsm.md").frontmatter["sourceFileName"] == (
+        other.name
+    )
+    assert set(book.parent.rglob("*")) == before
+    single = tmp_path / "single"
+    assert cli.main(["--json", "export", str(book), "--output-dir", str(single)]) == 0
+    assert [path.name for path in single.iterdir()] == ["book.xlsx.md"]
+
+
+def test_output_dir_keeps_existing_output_guards(environment, tmp_path, capsys):
+    _, book, calls = environment
+    target = tmp_path / "exports"
+    output = target / "book.xlsx.md"
+    output.parent.mkdir()
+    output.write_text("Reviewed output.", encoding="utf-8")
+    assert cli.main(["--json", "export", str(book), "--output-dir", str(target), "--context"]) == 1
+    assert output.read_text() == "Reviewed output." and not calls
+    assert not list(target.glob(".*.export-lock"))
+    arguments = ["--json", "export", str(book), "--output-dir", str(target), "--context", "--force"]
+    assert cli.main(arguments) == 0
+    images = list(target.glob("img/*/*/*/001.png"))
+    assert len(images) == 1 and images[0].relative_to(target).as_posix() in output.read_text(
+        encoding="utf-8"
+    )
+    assert not (book.parent / "img").exists() and not book.with_name(book.name + ".md").exists()
+    capsys.readouterr()
+    (tmp_path / "file.txt").write_text("not a folder", encoding="utf-8")
+    assert cli.main(["--json", "export", str(book), "--output-dir", str(tmp_path / "file.txt")]) == 3
+    assert json.loads(capsys.readouterr().out)["status"] == "config-error"
+
+
+@pytest.mark.parametrize("options", [[], ["--context"]])
+def test_output_dir_dry_run_creates_nothing(environment, tmp_path, capsys, options):
+    _, book, calls = environment
+    before = set(tmp_path.rglob("*"))
+    target = tmp_path / "new" / "exports"
+    arguments = ["--json", "export", str(book.parent), "--output-dir", str(target), "--dry-run"]
+    assert cli.main([*arguments, *options]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["planned"] == 1 and result["results"][0]["outputPath"] == str(
+        target / "book.xlsx.md"
+    )
+    assert set(tmp_path.rglob("*")) == before and not calls
+
+
+def test_output_and_output_dir_cannot_be_combined(environment, tmp_path, capsys):
+    _, book, _ = environment
+    arguments = ["--json", "export", str(book), "--output", str(tmp_path / "a.md")]
+    with pytest.raises(SystemExit) as error:
+        cli.main([*arguments, "--output-dir", str(tmp_path / "out")])
+    assert error.value.code == 2
+    assert json.loads(capsys.readouterr().out)["status"] == "argument-error"
+    assert not (tmp_path / "a.md").exists() and not (tmp_path / "out").exists()
+
+
+def test_text_export_says_it_has_no_ai_descriptions(environment):
+    _, book, _ = environment
+    output = book.with_name(book.name + ".md")
+    assert cli.main(["--json", "export", str(book)]) == 0
+    text = output.read_text(encoding="utf-8")
+    body = text[text.index("\n---\n") + 5 :]
+    # The notice sits between the title and the Workbook Map after sheet arrangement.
+    assert body.startswith("\n# Example title\n\n" + export_module.NO_CONTEXT_NOTICE + "\n\n## Workbook Map\n")
+    assert body.count(export_module.NO_CONTEXT_NOTICE) == 1
+    assert cli.main(["--json", "export", str(book), "--context", "--force"]) == 0
+    assert export_module.NO_CONTEXT_NOTICE not in output.read_text(encoding="utf-8")
+
+
+def test_export_frontmatter_records_last_modified_by(environment):
+    _, book, _ = environment
+    assert cli.main(["--json", "export", str(book)]) == 0
+    lines = _header(book.with_name(book.name + ".md")).splitlines()
+    assert lines[lines.index("author: Example author") + 1] == 'lastModifiedBy: ""'
+    book = create_workbook(book, last_modified_by="Example editor")
+    assert cli.main(["--json", "export", str(book), "--force"]) == 0
+    note = read_note(book.with_name(book.name + ".md"))
+    assert note.frontmatter["lastModifiedBy"] == "Example editor"
+    keys = list(note.frontmatter)
+    assert keys.index("lastModifiedBy") == keys.index("author") + 1
+
+
+def test_context_export_log_summary_names_export(environment, capsys):
+    _, book, _ = environment
+    assert cli.main(["--json", "export", str(book), "--context"]) == 0
+    err = capsys.readouterr().err
+    assert "AI export: result=success" in err and "AI pull:" not in err
+
+
+def test_force_does_not_replace_a_synchronized_proxy_note(environment, tmp_path):
+    _, book, _ = environment
+    target = tmp_path / "notes"
+    output = target / "book.xlsx.md"
+    output.parent.mkdir()
+    proxy = '---\ntype: Excel\nschemaVersion: "4.0.0"\ntitle: Example\n---\n\nMy notes.\n'
+    output.write_text(proxy, encoding="utf-8")
+    assert cli.main(["--json", "export", str(book), "--output-dir", str(target), "--force"]) == 1
+    assert output.read_text(encoding="utf-8") == proxy
+    assert cli.main(["--json", "export", str(book), "--output", str(output), "--force"]) == 1
+    assert output.read_text(encoding="utf-8") == proxy
+
+
+def test_output_dir_dry_run_reports_a_file_blocking_the_folder(environment, tmp_path, capsys):
+    _, book, calls = environment
+    create_workbook(book.parent / "nested" / "other.xlsx")
+    target = tmp_path / "exports"
+    target.mkdir()
+    (target / "nested").write_text("not a folder", encoding="utf-8")
+    arguments = ["--json", "export", str(book.parent), "--output-dir", str(target), "--dry-run"]
+    assert cli.main([*arguments, "--context"]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["planned"] == 1 and result["errors"] == 1 and not calls
+    assert "blocked by a file" in next(
+        item["message"] for item in result["results"] if item["status"] == "export-error"
+    )
+
+
+def test_output_dir_rejects_a_linked_subfolder_outside_it(environment, tmp_path, capsys):
+    _winapi = pytest.importorskip("_winapi")
+    _, book, _ = environment
+    create_workbook(book.parent / "nested" / "other.xlsx")
+    target = tmp_path / "exports"
+    target.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    _winapi.CreateJunction(str(outside), str(target / "nested"))
+    assert cli.main(["--json", "export", str(book.parent), "--output-dir", str(target)]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["exported"] == 1 and (target / "book.xlsx.md").exists()
+    assert "escapes --output-dir" in next(
+        item["message"] for item in result["results"] if item["status"] == "export-error"
+    )
+    assert list(outside.iterdir()) == []
+
+
+def test_force_does_not_replace_markdown_with_unreadable_frontmatter(environment, tmp_path):
+    _, book, _ = environment
+    output = tmp_path / "notes" / "book.xlsx.md"
+    output.parent.mkdir()
+    broken = "---\ntype: Excel\ntitle: [unclosed\n---\n\nMy notes.\n"
+    output.write_text(broken, encoding="utf-8")
+    assert cli.main(["--json", "export", str(book), "--output", str(output), "--force"]) == 1
+    assert output.read_text(encoding="utf-8") == broken
+
+
+@pytest.mark.parametrize("options", [["--dry-run"], ["--force"]])
+def test_output_dir_rejects_a_linked_assets_folder(environment, tmp_path, capsys, options):
+    _winapi = pytest.importorskip("_winapi")
+    _, book, calls = environment
+    target = tmp_path / "exports"
+    target.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    _winapi.CreateJunction(str(outside), str(target / "img"))
+    arguments = ["--json", "export", str(book), "--output-dir", str(target), "--context"]
+    assert cli.main([*arguments, *options]) == 1
+    assert "assets directory" in json.loads(capsys.readouterr().out)["results"][0]["message"]
+    assert list(outside.iterdir()) == [] and not calls
+
+
+def test_output_dir_rejects_books_that_share_one_linked_output(environment, tmp_path, capsys):
+    _winapi = pytest.importorskip("_winapi")
+    _, book, _ = environment
+    create_workbook(book.parent / "a" / "same.xlsx")
+    create_workbook(book.parent / "b" / "same.xlsx")
+    target = tmp_path / "exports"
+    (target / "a").mkdir(parents=True)
+    _winapi.CreateJunction(str(target / "a"), str(target / "b"))
+    assert cli.main(["--json", "export", str(book.parent), "--output-dir", str(target)]) == 3
+    assert "share one export output" in json.loads(capsys.readouterr().out)["message"]
+    assert list((target / "a").iterdir()) == []
+
+
+def test_text_export_ignores_a_linked_assets_folder(environment, tmp_path):
+    _winapi = pytest.importorskip("_winapi")
+    _, book, _ = environment
+    target = tmp_path / "exports"
+    target.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    _winapi.CreateJunction(str(outside), str(target / "img"))
+    assert cli.main(["--json", "export", str(book), "--output-dir", str(target)]) == 0
+    assert (target / "book.xlsx.md").exists() and list(outside.iterdir()) == []
+
+
+def test_force_replaces_markdown_with_empty_frontmatter(environment, tmp_path):
+    _, book, _ = environment
+    output = tmp_path / "notes" / "book.xlsx.md"
+    output.parent.mkdir()
+    output.write_text("---\n---\n\nOld export.\n", encoding="utf-8")
+    assert cli.main(["--json", "export", str(book), "--output", str(output), "--force"]) == 0
+    assert read_note(output).frontmatter["type"] == "ExcelExport"
+
+
+def test_force_keeps_a_proxy_note_with_a_byte_order_mark(environment, tmp_path):
+    _, book, _ = environment
+    output = tmp_path / "notes" / "book.xlsx.md"
+    output.parent.mkdir()
+    proxy = "﻿---\ntype: Excel\ntitle: Example\n---\n\nMy notes.\n".encode()
+    output.write_bytes(proxy)
+    assert cli.main(["--json", "export", str(book), "--output", str(output), "--force"]) == 1
+    assert output.read_bytes() == proxy

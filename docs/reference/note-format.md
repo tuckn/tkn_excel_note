@@ -9,8 +9,8 @@
 | 観点 | 書き出し（`export`） | 代理ノート（`pull`） |
 | --- | --- | --- |
 | `type` | `ExcelExport` | `Excel` |
-| `schemaVersion` | `"1.0"` | `"4.0.0"` |
-| 保存先 | 既定は各ブックの隣。単体のブックは `--output` で変更可能 | `sources.<id>.notes.dir` |
+| `schemaVersion` | `"1.1"` | `"4.0.0"` |
+| 保存先 | 既定は各ブックの隣。`--output-dir` で別のフォルダ（入力フォルダからの相対パスを保持）、単体のブックは `--output` でファイル名も変更可能 | `sources.<id>.notes.dir` |
 | 管理マーカー | なし | ツールが管理する本文を `excel-catalog` マーカーで囲む |
 | 更新 | `--force` で全体を置き換え | 管理マーカー内と同期対象の Frontmatter だけを更新 |
 | `push` の対象 | 対象外 | 対象 |
@@ -99,8 +99,9 @@ uv run python -m excel_catalog_pipeline.note_migration --root "C:\path\to\notes\
 
 | 項目 | 内容 |
 | --- | --- |
-| `type` / `schemaVersion` | `ExcelExport` / `"1.0"` |
+| `type` / `schemaVersion` | `ExcelExport` / `"1.1"`。`"1.1"` で `lastModifiedBy` と、`--context` なしの本文の1行を追加（項目の追加だけで、`"1.0"` の項目と意味は変わりません） |
 | `title`、`subject`、`author`、`keywords`、`categories`、`comments` | Excel の文書プロパティ。タイトルが空の場合はファイル名（拡張子なし） |
+| `lastModifiedBy` | Excel の文書プロパティの最終更新者（`docProps/core.xml`）。ないときは `""` |
 | `sourceFileName` | 拡張子付きのファイル名 |
 | `sourceFullPath` | 元ブックの絶対パス |
 | `sourceCreated` / `sourceModified` | Excel の作成日時・更新日時 |
@@ -119,10 +120,11 @@ uv run python -m excel_catalog_pipeline.note_migration --root "C:\path\to\notes\
 ```markdown
 ---
 type: ExcelExport
-schemaVersion: "1.0"
+schemaVersion: "1.1"
 title: example
 subject: ""
 author: Example User
+lastModifiedBy: Example Editor
 keywords: ""
 categories: ""
 comments: ""
@@ -181,6 +183,7 @@ unsupportedSheets: []
 - 「内容」の下の見出しは、シートの内容に応じて AI が構成します。
 - 「出典画像」には、AI に送ったシート画像へのリンクを置きます。画像はノートと同じフォルダの `img/` にあり、相対パスで参照します。
 - `--context` なしの新規出力では、「シート」の下にシート名と `#### Extracted Text` を置き、「Workbook Map」はタイトル直下に置きます。ブック要約・使用profile・シート要約などのAI生成欄は作りません。
+- `export` を `--context` なしで実行した場合は、タイトルと「Workbook Map」の間に、AI の説明がなく文字の抽出だけであることを示す1行 `No AI descriptions: this note has extracted text only (exported without --context).` を置きます。代理ノート（`pull`）と、`--context` で書き出した Markdown には置きません。
 - 通常の `pull` は、過去のcontextと使用profile表示を保持して抽出テキストだけ更新します。手編集した要約も保持します。
 - 一部シートだけ `--context` で生成した場合も、各シートの枠と抽出欄は共通です。未解析シートにはAI生成欄を追加しません。
 

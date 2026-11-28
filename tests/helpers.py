@@ -17,7 +17,11 @@ def create_workbook(
     modified: str = "2026-01-01T00:00:00+09:00",
     workbook_id: str = "",
     macro_enabled: bool = False,
+    last_modified_by: str = "",
 ) -> Path:
+    modifier = (
+        f"<cp:lastModifiedBy>{last_modified_by}</cp:lastModifiedBy>" if last_modified_by else ""
+    )
     core = f"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties"
  xmlns:dc="http://purl.org/dc/elements/1.1/"
@@ -25,7 +29,7 @@ def create_workbook(
  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
  <dc:title>{title}</dc:title><dc:subject>{subject}</dc:subject>
  <dc:creator>{creator}</dc:creator><dc:description>{description}</dc:description>
- <cp:category>{category}</cp:category><cp:keywords>{keywords}</cp:keywords>
+ <cp:category>{category}</cp:category><cp:keywords>{keywords}</cp:keywords>{modifier}
  <dcterms:created xsi:type="dcterms:W3CDTF">{created}</dcterms:created>
  <dcterms:modified xsi:type="dcterms:W3CDTF">{modified}</dcterms:modified>
 </cp:coreProperties>"""

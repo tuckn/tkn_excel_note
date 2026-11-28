@@ -205,3 +205,12 @@ AI の説明の質は高かった。
 - AI の説明の記述が、どのセル範囲を根拠にしているか。レビューで引くときにシート名とセル番地が要ったが、説明に番地があるかどうかは、シートによって違った。
 - プロジェクトのフォルダに置いた設定ファイル（`generation.default_generator`）を `export` が読むか。読むなら、毎回の `--generator` は要らない。
 - `local_io` の原因（一時フォルダ、同時の実行、GitHub Copilot 側）。
+
+## 対応の状況
+
+2026-11-29 に、小さい4件を `export` に実装した（`CHANGELOG.md` の `Unreleased` を参照）。ほかの候補は未対応。
+
+- 10：`--output-dir <dir>` を追加した。`--output` で `.xlsx.md` で終わらない名前を指定したときの警告は、未決定のため実装していない。
+- 7：`--context` なしの書き出しに、タイトルの下の1行（`No AI descriptions: …`）を追加した。
+- 9：Frontmatter に `lastModifiedBy` を追加し、書き出しの `schemaVersion` を `"1.1"` にした。改版履歴のシートを拾う案は実装していない。
+- 12：`export` の集計行を `AI export: result=…` にした。トークン数が `unknown` になる件は GenAI Bridge 側のため扱っていない。

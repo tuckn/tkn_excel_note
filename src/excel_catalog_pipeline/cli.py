@@ -291,16 +291,24 @@ def build_parser() -> argparse.ArgumentParser:
     export = commands.add_parser(
         "export",
         help="Convert an Excel file or folder to independent Markdown.",
-        description="Export saved .xlsx/.xlsm workbooks to Markdown beside each workbook. "
+        description="Export saved .xlsx/.xlsm workbooks to Markdown beside each workbook "
+        "or under --output-dir. "
         "Folders are searched recursively. No source registration or synchronization state is used.",
     )
     export.add_argument(
         "input_path", type=Path, help="One Excel file or a folder to search recursively."
     )
-    export.add_argument(
+    export_targets = export.add_mutually_exclusive_group()
+    export_targets.add_argument(
         "--output",
         type=Path,
         help="Markdown path for a single file; default: <workbook filename>.md beside the workbook.",
+    )
+    export_targets.add_argument(
+        "--output-dir",
+        type=Path,
+        help="Folder for <workbook filename>.md notes, keeping paths relative to an input "
+        "folder; created when missing.",
     )
     export.add_argument(
         "--context",
@@ -718,6 +726,7 @@ def _execute(
                 config,
                 args.input_path,
                 output=args.output,
+                output_dir=args.output_dir,
                 with_context=args.context,
                 sheet_names=args.sheet,
                 dry_run=args.dry_run,

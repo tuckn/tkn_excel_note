@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import re
 import shutil
+import stat
 import tempfile
 import uuid
 from dataclasses import replace
@@ -14,7 +16,7 @@ from typing import Any
 
 import yaml
 
-from .adapters.markdown import _render_map
+from .adapters.markdown import NoteError, _render_map, parse_note
 from .adapters.ooxml import inspect_workbook
 from .ai_pull import usage_totals
 from .config import ConfigError
@@ -23,7 +25,7 @@ from .context_provider import utc_now
 from .context_source import ContextError, SheetSkipError, extract_sheet, sheet_list
 from .generation import resolve_generation
 from .models import Action, AppConfig, SourceConfig, WorkbookInfo
-from .note_frontmatter import ExportDumper
+from .note_frontmatter import NOTE_TYPE, ExportDumper
 from .paths import state_root
 from .shared_read import read_shared
 from .sheet_layout import arrange_sheets, managed
@@ -31,12 +33,24 @@ from .sheet_layout import arrange_sheets, managed
 EXTENSIONS = {".xlsx", ".xlsm"}
 
 
-def _targets(input_path: Path, output: Path | None) -> list[tuple[Path, Path]]:
+NO_CONTEXT_NOTICE = (
+    "No AI descriptions: this note has extracted text only (exported without --context)."
+)
+
+
+def _targets(
+    input_path: Path, output: Path | None, output_dir: Path | None = None
+) -> list[tuple[Path, Path]]:
+    if output is not None and output_dir is not None:
+        raise ConfigError("--output and --output-dir cannot be combined")
+    directory = output_dir.expanduser().absolute() if output_dir is not None else None
+    if directory is not None and directory.exists() and not directory.is_dir():
+        raise ConfigError("--output-dir must be a folder")
     selected = input_path.expanduser().resolve()
     if selected.is_dir():
         if output is not None:
             raise ConfigError(
-                "--output requires one Excel file; folder exports write beside each workbook"
+                "--output requires one Excel file; use --output-dir for a folder export"
             )
         books = sorted(
             (
@@ -60,31 +74,94 @@ def _targets(input_path: Path, output: Path | None) -> list[tuple[Path, Path]]:
         raise ConfigError("Select an existing .xlsx/.xlsm workbook or a folder")
     pairs = []
     for book in books:
-        target = (
-            output.expanduser().absolute()
-            if output is not None
-            else book.with_name(book.name + ".md")
-        )
+        if output is not None:
+            target = output.expanduser().absolute()
+        elif directory is not None:
+            # Keep the folder layout below the input folder and the default note name.
+            relative = book.relative_to(selected) if selected.is_dir() else Path(book.name)
+            target = directory / relative.with_name(book.name + ".md")
+        else:
+            target = book.with_name(book.name + ".md")
         if target.suffix.lower() != ".md":
             raise ConfigError("Export output must be a .md file")
         pairs.append((book, target))
+    seen: dict[str, str] = {}
+    for book, target in pairs:
+        # Windows folders ignore case, and linked subfolders can share one real folder,
+        # so Foo.xlsx and foo.xlsx (or two linked folders) would write one note.
+        try:
+            real = target.parent.resolve() / target.name
+        except (OSError, RuntimeError):
+            real = target  # Reported for this workbook alone when its output is checked.
+        key = os.path.normcase(str(real))
+        other = seen.setdefault(key, str(book))
+        if other != str(book):
+            raise ConfigError(f"Workbooks share one export output: {other} and {book}")
     return pairs
 
 
-def _guard_output(target: Path, force: bool) -> bytes | None:
-    if target.is_symlink() or getattr(target, "is_junction", lambda: False)():
+def _is_link(path: Path) -> bool:
+    # Path.is_junction() needs Python 3.12; the reparse tag also works on 3.11.
+    try:
+        tag = getattr(path.lstat(), "st_reparse_tag", 0)
+    except OSError:
+        return False
+    return path.is_symlink() or tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+
+
+def _within(path: Path, root: Path | None) -> bool:
+    return root is None or path.resolve().is_relative_to(root)
+
+
+def _is_proxy_note(target: Path, data: bytes) -> bool:
+    try:
+        # Decode like read_note, so synchronization and export agree on the type.
+        text = data.decode("utf-8-sig")
+        if re.match(r"\A---[ \t]*\r?\n---[ \t]*(?:\r?\n|\Z)", text):
+            return False  # Empty Frontmatter is valid and names no proxy note.
+        frontmatter = parse_note(target, text).frontmatter
+    except (NoteError, UnicodeDecodeError) as exc:
+        # A hand-edited proxy note may no longer parse; do not guess that it is safe.
+        raise ContextError(
+            "Cannot read the existing Markdown's Frontmatter; it was not replaced"
+        ) from exc
+    return str(frontmatter.get("type", "")).casefold() == NOTE_TYPE.casefold() or (
+        frontmatter.get("fileKind") == "excelWorkbook"
+    )
+
+
+def _guard_output(
+    target: Path, force: bool, root: Path | None = None, *, assets: bool = False
+) -> bytes | None:
+    if _is_link(target):
         raise ContextError("Export output must not be a symbolic link or junction")
+    if not _within(target.parent, root):
+        raise ContextError("Export output escapes --output-dir through a link")
+    # Only --context writes images; text exports never touch img/.
+    if assets and _is_link(target.parent / "img"):
+        raise ContextError("Export assets directory must not be a symbolic link or junction")
+    for parent in (target.parent, *target.parent.parents):
+        if parent.exists():
+            if not parent.is_dir():
+                raise ContextError("Export output folder is blocked by a file: " + str(parent))
+            break
     if target.exists():
         if not target.is_file():
             raise ContextError("Export output is not a file")
         if not force:
             raise ContextError("Markdown already exists; use --force to replace it intentionally")
-        return target.read_bytes()
+        # Judge and later compare the same bytes, so a swap in between is detected.
+        previous = target.read_bytes()
+        if _is_proxy_note(target, previous):
+            raise ContextError(
+                "Export output is a synchronized proxy note; --force does not replace it"
+            )
+        return previous
     return None
 
 
 def _unchanged_output(target: Path, previous: bytes | None) -> None:
-    if target.is_symlink() or getattr(target, "is_junction", lambda: False)():
+    if _is_link(target):
         raise ContextError("Export output changed during generation")
     if previous is None:
         if target.exists():
@@ -104,10 +181,11 @@ def _render_note(info: WorkbookInfo, data: bytes, config: AppConfig, with_contex
     ]
     frontmatter: dict[str, Any] = {
         "type": "ExcelExport",
-        "schemaVersion": "1.0",
+        "schemaVersion": "1.1",
         "title": info.core.get("title") or info.path.stem,
         "subject": info.core.get("subject", ""),
         "author": info.core.get("creator", ""),
+        "lastModifiedBy": info.core.get("lastModifiedBy", ""),
         "keywords": info.core.get("keywords", ""),
         "categories": info.core.get("category", ""),
         "comments": info.core.get("description", ""),
@@ -127,6 +205,7 @@ def _render_note(info: WorkbookInfo, data: bytes, config: AppConfig, with_contex
     lines = [
         "# " + _text(frontmatter["title"]).replace("\n", " "),
         "",
+        *([] if with_context else [NO_CONTEXT_NOTICE, ""]),
         "<!-- excel-catalog:begin workbook-map -->",
         "## Workbook Map",
         "",
@@ -224,6 +303,7 @@ def _generate(
         include_overview=True,
         storage_root=working / "runtime",
         usage_root=state_root() / "export" / "usage",
+        log_label="AI export",
     )
     result["command"] = "export"
     for item in result["results"]:
@@ -232,26 +312,38 @@ def _generate(
 
 
 def _publish(
-    book: Path, data: bytes, target: Path, previous: bytes | None, text: str, working: Path | None
+    book: Path,
+    data: bytes,
+    target: Path,
+    previous: bytes | None,
+    text: str,
+    working: Path | None,
+    root: Path | None = None,
 ) -> None:
     if read_shared(book) != data:
         raise ContextError("Workbook changed during export; run export again")
     _unchanged_output(target, previous)
+    # Folders may be relinked during generation; check the boundary again before writing.
+    if not _within(target.parent, root):
+        raise ContextError("Export output escapes --output-dir through a link")
     target.parent.mkdir(parents=True, exist_ok=True)
+    if not _within(target.parent, root):
+        raise ContextError("Export output escapes --output-dir through a link")
     lock = target.with_name("." + target.name + ".export-lock")
     stream = lock.open("x", encoding="utf-8")
     try:
         with stream:
             _unchanged_output(target, previous)
             if working is not None:
-                if (target.parent / "img").is_symlink():
-                    raise ContextError("Export assets directory must not be a symbolic link")
+                assets = target.parent / "img"
+                if _is_link(assets):
+                    raise ContextError(
+                        "Export assets directory must not be a symbolic link or junction"
+                    )
                 for generation in sorted((working / "img").glob("*/*/*")):
                     if generation.is_dir():
                         destination = target.parent / generation.relative_to(working)
-                        if not destination.resolve().is_relative_to(
-                            (target.parent / "img").resolve()
-                        ):
+                        if not destination.resolve().is_relative_to(assets.resolve()):
                             raise ContextError("Export assets escape their output directory")
                         shutil.copytree(generation, destination)
             temporary = target.with_name("." + target.name + "." + uuid.uuid4().hex + ".tmp")
@@ -277,6 +369,7 @@ def run_export(
     dry_run: bool,
     force: bool,
     logger: logging.Logger,
+    output_dir: Path | None = None,
     generator: str | None = None,
     prompt_profile: str | None = None,
     reference_texts: tuple[str, ...] = (),
@@ -295,7 +388,9 @@ def run_export(
                 no_reference=no_reference,
             ),
         )
-    pairs = _targets(input_path, output)
+    pairs = _targets(input_path, output, output_dir)
+    # Fix the real output root once, so later relinking cannot move the boundary.
+    root = output_dir.expanduser().absolute().resolve() if output_dir is not None else None
     actions: list[Action] = []
     for book, target in pairs:
         action = Action(
@@ -303,7 +398,7 @@ def run_export(
         )
         actions.append(action)
         try:
-            previous = _guard_output(target, force)
+            previous = _guard_output(target, force, root, assets=with_context)
             data = read_shared(book)
             source = SourceConfig(
                 "export", book.parent, ("*.xlsx", "*.xlsm"), target.parent, single_workbook=book
@@ -368,10 +463,11 @@ def run_export(
                         previous,
                         (working / target.name).read_text(encoding="utf-8"),
                         working,
+                        root,
                     )
                 action.status = "exported"
             else:
-                _publish(book, data, target, previous, preview, None)
+                _publish(book, data, target, previous, preview, None, root)
                 action.status = "exported"
             logger.info("[%s] %s -> %s", action.status, book, target)
         except Exception as exc:
