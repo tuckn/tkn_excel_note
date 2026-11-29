@@ -349,6 +349,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="Leave out the marks of struck-through and colored text (~~text~~ and "
         "{color:RRGGBB}text{/color}).",
     )
+    export_reuse = export.add_mutually_exclusive_group()
+    export_reuse.add_argument(
+        "--regenerate",
+        action="store_true",
+        help="With --context: describe every sheet again instead of reusing saved "
+        "descriptions, and replace what is saved.",
+    )
+    export_reuse.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="With --context: neither reuse nor save descriptions.",
+    )
+    export.add_argument(
+        "--cache-dir",
+        type=Path,
+        help="With --context: folder for saved descriptions (sheet images, extracted text "
+        "and AI output); default: the user's cache folder.",
+    )
 
     _add_generation_options(export)
 
@@ -731,6 +749,10 @@ def _execute(
             return 0
         if args.command == "export":
             _check_generation_options(args)
+            if not args.context and (args.regenerate or args.no_cache or args.cache_dir):
+                raise ConfigError("--regenerate, --no-cache and --cache-dir require --context")
+            if args.no_cache and args.cache_dir is not None:
+                raise ConfigError("--no-cache cannot be combined with --cache-dir")
             if args.report_dir is not None:
                 logger.warning(
                     "--report-dir does not apply to export; export does not save synchronization reports."
@@ -742,6 +764,9 @@ def _execute(
                 output_dir=args.output_dir,
                 marks=not args.no_marks,
                 layout=args.layout,
+                use_cache=not args.no_cache,
+                regenerate=args.regenerate,
+                cache_dir=args.cache_dir,
                 with_context=args.context,
                 sheet_names=args.sheet,
                 dry_run=args.dry_run,

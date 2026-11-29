@@ -43,6 +43,7 @@ from .context_source import (
     sheet_list,
 )
 from .context_tables import fit_evidence, shortened_evidence
+from .description_cache import DescriptionCache
 from .discovery import is_source_path_in_scope
 from .generation import reference_provenance
 from .models import ContextConfig, SourceConfig
@@ -528,7 +529,13 @@ def build_context(
     include_overview: bool = False,
     storage_root: Path | None = None,
     usage_root: Path | None = None,
+    cache: DescriptionCache | None = None,
 ) -> dict[str, Any]:
+    """Describe the selected sheets in the note, and the workbook when asked.
+
+    `cache` holds descriptions from earlier runs for a note that keeps none itself
+    (an export): a sheet found there is not rendered or sent to the AI again.
+    """
     if note_path is None:
         note, book_key = find_proxy(source, workbook, data)
     else:
@@ -599,6 +606,8 @@ def build_context(
     def run() -> None:
         connection: Profile | None = None
         plan: dict[str, Any] = {}
+        # In a dry run, saved descriptions are found but not yet placed in the note.
+        awaited = False
         for sheet, evidence in zip(selected, prepared, strict=True):
             result: dict[str, Any] = {"sheet": sheet["name"], "notePath": str(note)}
             results.append(result)
@@ -696,6 +705,88 @@ def build_context(
                 logger.info(
                     "Sheet %s: re-rendered saved AI output with the current template; no AI call.",
                     sheet["name"],
+                )
+                continue
+            kept = None
+            refused = False
+            # Besides the input, what else changes what the AI is given for the sheet.
+            saved_key = _key(
+                {"inputKey": key, "textOnly": text_only, "sheetState": sheet["state"]}
+            )
+            if cache is not None and not force:
+                kept = (
+                    cache.find_sheet(saved_key, sheet["id"])
+                    if dry_run
+                    else cache.restore_sheet(saved_key, sheet["id"], note.parent)
+                )
+            if kept is not None and cache is not None:
+                try:
+                    markdown = render_context(writing, kept.record["data"])
+                    markdown, _ = _prepare_markdown(
+                        markdown.replace("\r\n", "\n"), set(kept.assets)
+                    )
+                except ContextError as exc:
+                    # Saved output the current template or rules refuse is made again.
+                    logger.info(
+                        "Sheet %s: the saved description cannot be used (%s); generating it again.",
+                        sheet["name"],
+                        exc,
+                    )
+                    if not dry_run:
+                        shutil.rmtree(note.parent / kept.relative_dir, ignore_errors=True)
+                    # It stays saved until the new description is there to replace it.
+                    kept, refused = None, True
+            if kept is not None and dry_run:
+                result["status"] = "cached"
+                awaited = True
+                logger.info(
+                    "Sheet %s: would reuse a saved description; no rendering or AI call.",
+                    sheet["name"],
+                )
+                continue
+            if kept is not None:
+                block = _sheet_block(sheet, writing, markdown, kept.images, kept.record)
+                block_hash = digest(block.encode())
+                newline = "\r\n" if b"\r\n" in original else "\n"
+                new_text = arrange_context(
+                    update_text(text, sheet["id"], block.replace("\n", newline)),
+                    sheet_list(data),
+                    writing,
+                )
+                if include_overview:
+                    new_text = _mark_overview_stale(new_text, state_dir, sheet["id"], writing)
+                _publish_text(note, original, new_text, workbook, data)
+                atomic_json(
+                    state_path,
+                    {
+                        "inputKey": key,
+                        "blockSha256": block_hash,
+                        "assets": kept.assets,
+                        **({"textOnly": True} if kept.text_only else {}),
+                        "outputPath": (kept.relative_dir / "output.json").as_posix(),
+                        "outputSha256": kept.output_sha256,
+                        "snapshotSha256": kept.record["snapshotSha256"],
+                        "sourceFingerprint": evidence["fingerprint"],
+                        "generator": config.generator_id,
+                        "provider": kept.record["provider"],
+                        "model": kept.record["model"],
+                        "reference": reference_provenance(config),
+                        **writing.provenance(),
+                        "sheet": sheet["name"],
+                        "generatedAt": kept.record["generatedAt"],
+                        "reusedAt": utc_now(),
+                    },
+                )
+                result.update(
+                    status="cached",
+                    saved=True,
+                    imageCount=len(kept.images),
+                    generatedAt=kept.record["generatedAt"],
+                )
+                logger.info(
+                    "Sheet %s: reused a saved description (generated %s); no rendering or AI call.",
+                    sheet["name"],
+                    kept.record["generatedAt"],
                 )
                 continue
             result["status"] = "planned" if dry_run else "started"
@@ -859,7 +950,23 @@ def build_context(
                     },
                 )
                 result.update(status="written", imageCount=len(images), usagePath=str(usage_path))
+                if records and records[-1].get("attempt", 1) > 1:
+                    result["attempts"] = records[-1]["attempt"]
                 logger.info("Sheet %s: context generated.", sheet["name"])
+                # Saved as soon as it is done, so a later failure does not lose it.
+                if (
+                    cache is not None
+                    and saved_output
+                    and cache.save_sheet(
+                        saved_key,
+                        sheet["id"],
+                        destination,
+                        relative_dir,
+                        text_only=text_only,
+                        replace=refused,
+                    )
+                ):
+                    result["saved"] = True
 
         if include_overview:
             _build_overview(
@@ -876,6 +983,8 @@ def build_context(
                 force=force,
                 preview_text=preview_text,
                 usage_root=usage_directory,
+                cache=cache,
+                awaited=awaited,
             )
 
     try:
@@ -952,6 +1061,26 @@ def _collect_context(
     return notes
 
 
+def _kept_overview(
+    cache: DescriptionCache | None, key: str, writing: Any, logger: logging.Logger, *, force: bool
+) -> tuple[dict[str, Any], str, str] | None:
+    """A saved workbook summary for the key: its AI output, date and rendered text.
+
+    One that is refused stays saved; the summary generated instead replaces it.
+    """
+    kept = cache.overview(key) if cache is not None and not force else None
+    if kept is None:
+        return None
+    try:
+        markdown = render_context(writing, kept[0]).strip()
+        _prepare_markdown(markdown.replace("\r\n", "\n"), set())
+        return kept[0], kept[1], markdown
+    except ContextError as exc:
+        # Saved output the current template or rules refuse is made again.
+        logger.info("Workbook overview: the saved summary cannot be used (%s).", exc)
+        return None
+
+
 def _build_overview(
     note: Path,
     workbook: Path,
@@ -967,7 +1096,13 @@ def _build_overview(
     force: bool,
     preview_text: str | None,
     usage_root: Path,
+    cache: DescriptionCache | None = None,
+    awaited: bool = False,
 ) -> None:
+    """Summarize the workbook from its sheet descriptions.
+
+    `awaited` says a dry run found saved sheet descriptions that are not in the note yet.
+    """
     original = note.read_bytes() if note.exists() else (preview_text or "").encode()
     text = original.decode("utf-8-sig")
     sheets = sheet_list(data)
@@ -1001,7 +1136,7 @@ def _build_overview(
     connection = resolve_profile(config)
     writing = load_context_profile(config, stage="workbook")
     generation_plan(connection, config=config, stage="workbook")
-    needs_sheets = any(item["status"] == "planned" for item in results)
+    needs_sheets = awaited or any(item["status"] == "planned" for item in results)
     result: dict[str, Any] = {"kind": "workbook", "status": "planned", "notePath": str(note)}
     result["removedSheetIds"] = removed_ids
     result["generator"] = config.generator_id
@@ -1078,6 +1213,7 @@ def _build_overview(
     )
     unchanged = not force and old is not None and state.get("inputKey") == key
     saved_output = state.get("output") if isinstance(state.get("output"), dict) else None
+    reused = False
     if unchanged and state.get("templateSha256") == writing.template_sha256:
         result["status"] = "cached"
     elif unchanged and saved_output is None:
@@ -1092,6 +1228,14 @@ def _build_overview(
             markdown = render_context(writing, output).strip()
             generated_at = state.get("generatedAt") or utc_now()
             result["status"] = "rerendered"
+        elif (kept := _kept_overview(cache, key, writing, logger, force=force)) is not None:
+            output, generated_at, markdown = kept
+            result.update(status="cached", generatedAt=generated_at)
+            reused = True
+            logger.info(
+                "Workbook overview: reused a saved summary (generated %s); no AI call.",
+                generated_at,
+            )
         else:
             outputs: list[dict[str, Any]] = []
             generation_plan(connection, config=config, stage="workbook", check_executable=True)
@@ -1109,7 +1253,13 @@ def _build_overview(
             output = outputs[-1] if outputs else None
             generated_at = utc_now()
             result["status"] = "written"
+            if records and records[-1].get("attempt", 1) > 1:
+                result["attempts"] = records[-1]["attempt"]
         markdown, converted = _prepare_markdown(markdown.replace("\r\n", "\n"), set())
+        # Saved only once it passed every check, or the next run would meet it again.
+        if result["status"] == "written" and cache is not None and output is not None:
+            # A saved summary for this key was not used, so this one takes its place.
+            cache.save_overview(key, output, generated_at, replace=True)
         if converted:
             result["localLinksConverted"] = len(converted)
             logger.warning(
@@ -1190,7 +1340,7 @@ def _build_overview(
         encoded = (b"\xef\xbb\xbf" if original.startswith(b"\xef\xbb\xbf") else b"") + text.encode(
             "utf-8"
         )
-        if result["status"] == "cached":
+        if result["status"] == "cached" and not reused:
             result["status"] = "refreshed"
         temporary = note.with_name(f".{note.name}.{uuid.uuid4().hex}.tmp")
         try:
@@ -1200,7 +1350,7 @@ def _build_overview(
             temporary.replace(note)
         finally:
             temporary.unlink(missing_ok=True)
-    if result["status"] in {"written", "rerendered"}:
+    if result["status"] in {"written", "rerendered"} or reused:
         atomic_json(state_path, state)
 
 
@@ -1221,6 +1371,7 @@ def run_context(
     storage_root: Path | None = None,
     usage_root: Path | None = None,
     log_label: str = "AI pull",
+    cache: DescriptionCache | None = None,
 ) -> dict[str, Any]:
     started = time.monotonic()
     workbook = resolve_workbook(source, workbook_selector, config)
@@ -1253,12 +1404,17 @@ def run_context(
         include_overview=include_overview,
         storage_root=storage_root,
         usage_root=usage_root,
+        cache=cache,
     )
     result["durationSeconds"] = round(time.monotonic() - started, 3)
+    statuses = [item.get("status") for item in result["results"]]
     logger.info(
-        "%s: result=%s | duration=%.1fs | AI calls=%d | input=%s tokens | output=%s tokens",
+        "%s: result=%s | reused=%d | generated=%d | duration=%.1fs | AI calls=%d | "
+        "input=%s tokens | output=%s tokens",
         log_label,
         result["status"],
+        statuses.count("cached"),
+        statuses.count("written"),
         result["durationSeconds"],
         result["usage"]["calls"],
         result["usage"]["inputTokens"] if result["usage"]["inputTokens"] is not None else "unknown",

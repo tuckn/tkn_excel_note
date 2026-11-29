@@ -80,6 +80,8 @@ generation:
 
   # Ordered parent directories for custom prompt profiles (resolved from the working directory).
   prompt_profile_dirs: []
+  # Further attempts after an AI call fails in a way that may pass (0 to 5; 0 disables them).
+  retries: 2
   limits:
     max_reference_chars: 20000  # Total reference text per invocation; never truncated.
     max_images: 24

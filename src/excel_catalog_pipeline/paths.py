@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import stat
 import tempfile
 from pathlib import Path
 
@@ -33,6 +34,22 @@ def cache_root() -> Path:
     if os.name == "nt":
         return Path.home() / ".cache" / APPLICATION_ID
     return Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / APPLICATION_ID
+
+
+def is_link(path: Path) -> bool:
+    """Whether `path` is a symbolic link or a junction."""
+    if path.is_symlink():
+        return True
+    # Path.is_junction() needs Python 3.12; the reparse tag also works on 3.11.
+    # Only Windows defines the tag, and other systems have no junctions.
+    mount_point = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", None)
+    if mount_point is None:
+        return False
+    try:
+        tag = getattr(path.lstat(), "st_reparse_tag", 0)
+    except OSError:
+        return False
+    return bool(tag == mount_point)
 
 
 def temporary_root() -> Path:

@@ -117,6 +117,8 @@ class ContextConfig:
     max_workbook_mb: int = 100
     max_reference_chars: int = 20000
     max_render_seconds: int = 600
+    # Further attempts after an AI call fails in a way that may pass; 0 disables them.
+    retries: int = 2
     # Resolved invocation data, excluded from persisted configuration.
     generator_id: str | None = None
     reference_inputs: tuple[ReferenceInput, ...] = ()

@@ -10,7 +10,7 @@
 | --- | --- |
 | 同期・status | `status`, `command`, `changed`, `conflicts`, `errors`, `writeEnabled`, `statusCounts`, `reportPath`, `differencesPath`, `backupPath` と対象別 `results`。context実行時は`usage`。 |
 | 対象別同期結果 | `status`, `sourceRoot`, `sourcePath`, `notePath`, `workbookPath`, `message`, `conflictFields`, `fieldDifferences`, `details`。sourcePathは従来の相対パス、workbookPathは入力ルートを補った絶対パス。 |
-| export | `command`, `status`, `dryRun`, `files`, `exported`, `planned`, `errors`, `usage`, `results`。各結果の `inputPath`, `outputPath`, `status`, `message` 。`--layout split` では、シートごとのファイルを置くフォルダの `folderPath` も。 |
+| export | `command`, `status`, `dryRun`, `files`, `exported`, `planned`, `errors`, `usage`, `results`。各結果の `inputPath`, `outputPath`, `status`, `message` 。`--layout split` では、シートごとのファイルを置くフォルダの `folderPath` も。`--context` では、`context.results` にシートごととブック要約の `status`（`written`=生成、`cached`=保存済みの説明を再利用、`skipped`、`error` など）、再利用した説明を作った日時 `generatedAt`、説明が次の書き出しのために保存されていることを示す `saved`、やり直した場合の呼び出し回数 `attempts` も。 |
 | 設定操作 | initは `status`, `command`, `configPath`。listは既存の `config`, `loaded_sources`, `winning_sources` と選択profile・schema情報。 |
 | workbook list-sheets | `command`, `status`, `sheets`。 |
 | エラー | `status`, `command`, `message` と分かる範囲の `configPath`, `inputPath`, `workbookPath`, `sourceId`, `targetPath`。パスを文章から抽出する必要はありません。 |

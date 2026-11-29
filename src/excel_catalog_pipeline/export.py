@@ -9,8 +9,6 @@ import json
 import logging
 import os
 import re
-import shutil
-import stat
 import tempfile
 import uuid
 import zipfile
@@ -28,10 +26,12 @@ from .config import ConfigError
 from .context import run_context
 from .context_provider import utc_now
 from .context_source import ContextError, sheet_list
+from .description_cache import KEEP_DAYS, DescriptionCache, default_root
 from .export_layout import MANIFEST, SplitPlan, extraction_body, plan_split, split_note
 from .generation import resolve_generation
 from .models import Action, AppConfig, SourceConfig, WorkbookInfo
 from .note_frontmatter import NOTE_TYPE, ExportDumper
+from .paths import is_link as _is_link
 from .paths import state_root
 from .shared_read import read_shared
 from .sheet_layout import arrange_sheets, managed
@@ -107,21 +107,6 @@ def _targets(
         if other != str(book):
             raise ConfigError(f"Workbooks share one export output: {other} and {book}")
     return pairs
-
-
-def _is_link(path: Path) -> bool:
-    if path.is_symlink():
-        return True
-    # Path.is_junction() needs Python 3.12; the reparse tag also works on 3.11.
-    # Only Windows defines the tag, and other systems have no junctions.
-    mount_point = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", None)
-    if mount_point is None:
-        return False
-    try:
-        tag = getattr(path.lstat(), "st_reparse_tag", 0)
-    except OSError:
-        return False
-    return bool(tag == mount_point)
 
 
 def _within(path: Path, root: Path | None) -> bool:
@@ -566,6 +551,7 @@ def _generate(
     logger: logging.Logger,
     *,
     dry_run: bool,
+    cache: DescriptionCache | None = None,
 ) -> dict[str, Any]:
     staged = working / target.name
     if not dry_run:
@@ -586,11 +572,54 @@ def _generate(
         storage_root=working / "runtime",
         usage_root=state_root() / "export" / "usage",
         log_label="AI export",
+        cache=cache,
     )
     result["command"] = "export"
     for item in result["results"]:
         item["notePath"] = str(target)
     return result
+
+
+def _failure(result: dict[str, Any], cache: DescriptionCache | None) -> ContextError:
+    """The error that stopped generation, saying what the next run will not redo."""
+    message = next(item["message"] for item in result["results"] if item["status"] == "error")
+    done = sum("sheet" in item and item.get("saved") is True for item in result["results"])
+    if cache is not None and done:
+        # With --regenerate, the same command would describe the saved sheets again.
+        again = "the same command" if cache.read else "the command without --regenerate"
+        message += f" {done} sheet description(s) are saved; run {again} to continue."
+    return ContextError(message)
+
+
+def _copy_assets(source: Path, destination: Path) -> None:
+    """Copy one generation's files beside the note.
+
+    A reused description keeps its folder name, so the folder may be there from an
+    earlier export: files already there are kept when they are the same.
+    """
+    if _is_link(destination):
+        raise ContextError("Export assets directory must not be a symbolic link or junction")
+    destination.mkdir(parents=True, exist_ok=True)
+    for path in sorted(source.iterdir()):
+        target = destination / path.name
+        data = path.read_bytes()
+        if not os.path.lexists(target):
+            # Another export may publish the same file now: a complete file is put in
+            # place without replacing one, and the one found there is compared below.
+            temporary = destination / f".{path.name}.{uuid.uuid4().hex}.tmp"
+            try:
+                temporary.write_bytes(data)
+                _create(temporary, target, data)
+                continue
+            except FileExistsError:
+                pass
+            finally:
+                temporary.unlink(missing_ok=True)
+        if _is_link(target) or not target.is_file() or target.read_bytes() != data:
+            raise ContextError(
+                f"Export assets differ from the saved description: {target}. "
+                "Remove that folder, or use --regenerate to describe the sheet again."
+            )
 
 
 def _publish(
@@ -640,7 +669,7 @@ def _publish(
                             destination = home / generation.relative_to(working)
                             if not destination.resolve().is_relative_to(assets.resolve()):
                                 raise ContextError("Export assets escape their output directory")
-                            shutil.copytree(generation, destination)
+                            _copy_assets(generation, destination)
                 temporary = target.with_name("." + target.name + "." + uuid.uuid4().hex + ".tmp")
                 try:
                     temporary.write_text(_plain_markdown(text), encoding="utf-8", newline="\n")
@@ -706,6 +735,9 @@ def run_export(
     output_dir: Path | None = None,
     marks: bool = True,
     layout: str = "single",
+    use_cache: bool = True,
+    regenerate: bool = False,
+    cache_dir: Path | None = None,
     generator: str | None = None,
     prompt_profile: str | None = None,
     reference_texts: tuple[str, ...] = (),
@@ -715,6 +747,20 @@ def run_export(
     if layout not in {"single", "split"}:
         raise ConfigError(f"Unknown export layout: {layout!r}")
     split = layout == "split"
+    cache: DescriptionCache | None = None
+    if with_context and use_cache:
+        location = cache_dir.expanduser().absolute() if cache_dir is not None else default_root()
+        try:
+            cache = DescriptionCache(location, logger, read=not regenerate)
+        except OSError as exc:
+            # The export itself does not depend on descriptions saved earlier.
+            logger.warning("Saved descriptions are not available: %s", exc)
+        if cache is not None and not dry_run:
+            removed = cache.prune()
+            if removed:
+                logger.info(
+                    "Removed %d saved description(s) not used for %d days.", removed, KEEP_DAYS
+                )
     if with_context:
         config = replace(
             config,
@@ -769,16 +815,11 @@ def run_export(
                         sheet_names,
                         logger,
                         dry_run=True,
+                        cache=cache,
                     )
                     action.details["context"] = result
                     if result["status"] == "error":
-                        raise ContextError(
-                            next(
-                                item["message"]
-                                for item in result["results"]
-                                if item["status"] == "error"
-                            )
-                        )
+                        raise _failure(result, None)
                 action.status = "would-export"
             elif with_context:
                 with tempfile.TemporaryDirectory(prefix="excel-note-export-") as directory:
@@ -793,16 +834,11 @@ def run_export(
                         sheet_names,
                         logger,
                         dry_run=False,
+                        cache=cache,
                     )
                     action.details["context"] = result
                     if result["status"] == "error":
-                        raise ContextError(
-                            next(
-                                item["message"]
-                                for item in result["results"]
-                                if item["status"] == "error"
-                            )
-                        )
+                        raise _failure(result, cache)
                     _finish(
                         book,
                         data,

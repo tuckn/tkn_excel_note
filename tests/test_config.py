@@ -514,3 +514,16 @@ def test_profile_precedence_does_not_rewrite_files(tmp_path, monkeypatch):
     assert load_config(cwd=tmp_path).context.prompt_profile == "default-en"
     assert load_config(cwd=tmp_path, explicit=explicit).context.prompt_profile == "custom"
     assert (shared.read_bytes(), explicit.read_bytes()) == before
+
+
+def test_retries_default_and_bounds():
+    defaults = config_module.validate_config(config_module.DEFAULT_CONFIG)
+    assert defaults.context.retries == 2
+    assert config_as_dict(defaults)["generation"]["retries"] == 2
+    assert "retries: 2" in config_template_text()
+    for value in (0, 5):
+        changed = config_module.validate_config({**config_module.DEFAULT_CONFIG, "generation": {"retries": value}})
+        assert changed.context.retries == value
+    for value in (-1, 6, True, "2", None):
+        with pytest.raises(ConfigError, match="generation.retries"):
+            config_module.validate_config({**config_module.DEFAULT_CONFIG, "generation": {"retries": value}})

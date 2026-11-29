@@ -414,3 +414,124 @@ def test_bridge_receives_lower_authority_references_in_both_stages(
     assert record["reference"]["count"] == 1 and record["reference"]["chars"] == 22
     assert len(record["reference"]["sha256"]) == 64
     assert "PRIVATE REFERENCE BODY" not in journal.read_text()
+
+
+def _codex_run(outcomes):
+    """A provider process that fails or answers in turn; the last outcome repeats."""
+    calls = []
+
+    def run(command, *args, **kwargs):
+        outcome = outcomes[min(len(calls), len(outcomes) - 1)]
+        calls.append(outcome)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        Path(command[command.index("--output-last-message") + 1]).write_text(outcome)
+        return '{"type":"turn.completed","usage":{"input_tokens":20,"output_tokens":3}}'
+
+    return run, calls
+
+
+def test_passing_failure_is_tried_again_and_every_attempt_is_journaled(
+    setup_provider, monkeypatch, retry_waits
+):
+    # An OSError inside the Bridge call is reported as local_io.
+    run, calls = _codex_run([OSError("folder in use"), GOOD])
+    monkeypatch.setattr(cli, "run_process", run)
+    records = []
+    assert "Good" in generate(setup_provider, on_usage=records.append)
+    assert len(calls) == 2 and retry_waits == [15.0]
+    assert [(item["attempt"], item["status"]) for item in records] == [(1, "failed"), (2, "success")]
+    journal = setup_provider[1]
+    assert json.loads(journal.read_text())["status"] == "success"
+    earlier = json.loads(journal.with_name("usage.attempt1.json").read_text())
+    assert earlier["status"] == "failed" and earlier["errorCode"] == "local_io"
+
+
+def test_attempts_end_at_the_configured_number(setup_provider, monkeypatch, retry_waits):
+    run, calls = _codex_run(["not json"])
+    monkeypatch.setattr(cli, "run_process", run)
+    records = []
+    with pytest.raises(ContextError, match=r"invalid_json.*gave up after 3 attempts"):
+        generate(setup_provider, on_usage=records.append)
+    assert len(calls) == len(records) == 3 and retry_waits == [15.0, 60.0]
+    assert sorted(path.name for path in setup_provider[1].parent.glob("usage*.json")) == [
+        "usage.attempt1.json",
+        "usage.attempt2.json",
+        "usage.json",
+    ]
+
+
+def test_no_further_attempt_when_retries_are_off_or_the_failure_stays(
+    setup_provider, monkeypatch, retry_waits
+):
+    image, journal = setup_provider
+    run, calls = _codex_run(["not json"])
+    monkeypatch.setattr(cli, "run_process", run)
+    with pytest.raises(ContextError, match=r"invalid_json.*; not retried\."):
+        provider.generate_markdown(
+            ContextConfig(retries=0), {"sheet": "Data"}, [image], journal, LOGGER
+        )
+    assert len(calls) == 1
+    run, calls = _codex_run([ProviderError("provider stopped", code="process_exit")])
+    monkeypatch.setattr(cli, "run_process", run)
+    with pytest.raises(ContextError, match=r"process_exit.*; not retried\."):
+        generate(setup_provider)
+    assert len(calls) == 1 and retry_waits == []
+
+
+def test_wait_grows_follows_the_provider_and_is_bounded():
+    passing = ProviderError("busy", code="http_503", retryable=True)
+    assert [provider.retry_wait(passing, attempt) for attempt in (1, 2, 3, 4)] == [
+        15.0,
+        60.0,
+        240.0,
+        300.0,
+    ]
+    asked = ProviderError("slow down", code="http_429", retryable=True, retry_after_seconds=90)
+    assert provider.retry_wait(asked, 1) == 90.0 and provider.retry_wait(asked, 3) == 240.0
+    # Longer than this tool waits: asking again sooner would only use up the attempts.
+    long = ProviderError("slow down", code="http_429", retryable=True, retry_after_seconds=301)
+    assert provider.retry_wait(long, 1) is None
+    edge = ProviderError("slow down", code="http_429", retryable=True, retry_after_seconds=300)
+    assert provider.retry_wait(edge, 1) == 300.0
+    for code in ("timeout", "process_exit", "authentication", "executable_missing", "http_400"):
+        assert provider.retry_wait(ProviderError("stays", code=code), 1) is None
+    for code in sorted(provider.RETRY_CODES):
+        assert provider.retry_wait(ProviderError("passes", code=code), 1) == 15.0
+
+
+def test_answer_that_breaks_the_text_rules_is_asked_for_again(
+    setup_provider, monkeypatch, retry_waits
+):
+    # Fits the schema, but a text field holds a heading.
+    run, calls = _codex_run([GOOD.replace("Good", "## Unmanaged heading"), GOOD])
+    monkeypatch.setattr(cli, "run_process", run)
+    records = []
+    assert "Good" in generate(setup_provider, on_usage=records.append)
+    assert len(calls) == 2 and retry_waits == [15.0]
+    assert [(item["attempt"], item["status"]) for item in records] == [(1, "failed"), (2, "success")]
+    assert records[0]["errorCode"] == "invalid_output"
+    run, calls = _codex_run([GOOD.replace("Good", "## Unmanaged heading")])
+    monkeypatch.setattr(cli, "run_process", run)
+    with pytest.raises(ContextError, match=r"invalid_output.*gave up after 3 attempts"):
+        generate(setup_provider)
+    assert len(calls) == 3
+
+
+def test_retry_log_names_the_record_of_the_failed_call(setup_provider, monkeypatch, caplog):
+    run, _ = _codex_run([OSError("folder in use"), GOOD])
+    monkeypatch.setattr(cli, "run_process", run)
+    with caplog.at_level(logging.WARNING, logger="bridge-tests"):
+        generate(setup_provider)
+    earlier = setup_provider[1].with_name("usage.attempt1.json")
+    assert str(earlier) in caplog.text and earlier.is_file()
+
+
+def test_wait_longer_than_allowed_ends_the_attempts(setup_provider, monkeypatch, retry_waits):
+    busy = ProviderError("slow down", code="http_429", retryable=True, retry_after_seconds=20)
+    later = ProviderError("slow down", code="http_429", retryable=True, retry_after_seconds=900)
+    run, calls = _codex_run([busy, later])
+    monkeypatch.setattr(cli, "run_process", run)
+    with pytest.raises(ContextError, match=r"http_429.*gave up after 2 attempts"):
+        generate(setup_provider)
+    assert len(calls) == 2 and retry_waits == [20.0]

@@ -532,6 +532,10 @@ def _context_values(raw: dict[str, Any]) -> dict[str, Any]:
                 raise ConfigError(f"{key} must be a list of directory paths")
             context_values[name] = tuple(str(_path_value(item, key)) for item in value)
             continue
+        if name == "retries":
+            if type(value) is not int or not 0 <= value <= 5:
+                raise ConfigError(f"{key} must be an integer from 0 to 5")
+            continue
         if name == "max_input_chars":
             if value is not None and (type(value) is not int or value <= 0):
                 raise ConfigError(f"{key} must be a positive integer or null")

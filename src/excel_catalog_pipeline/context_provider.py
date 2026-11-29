@@ -239,10 +239,121 @@ def generate_markdown(
             plan = runtime.plan(request, check_executable=True)
     except GenAIError as exc:
         raise ContextError(f"Bridge input validation failed ({exc.code}): {exc}") from exc
+    attempts = config.retries + 1
+    for attempt in range(1, attempts + 1):
+        try:
+            return _attempt(
+                config,
+                connection,
+                request,
+                plan,
+                writing,
+                evidence,
+                images,
+                (payload, ordinary_chars, compact),
+                usage_path,
+                logger,
+                attempt=attempt,
+                on_usage=on_usage,
+                on_output=on_output,
+            )
+        except _CallFailed as failed:
+            error = failed.error
+            wait = retry_wait(error, attempt) if attempt < attempts else None
+            if wait is None:
+                ending = "not retried" if attempt == 1 else f"gave up after {attempt} attempts"
+                raise ContextError(
+                    f"Bridge generation failed ({error.code}): {error}; {ending}."
+                ) from error
+            # Each attempt keeps its own usage record; usage_path names the last one.
+            earlier = usage_path.with_name(f"{usage_path.stem}.attempt{attempt}.json")
+            usage_path.replace(earlier)
+            logger.warning(
+                "Sheet %s: AI call failed (%s); retrying in %d s (retry %d of %d). "
+                "The failed call's record is now %s",
+                evidence["sheet"],
+                error.code,
+                round(wait),
+                attempt,
+                config.retries,
+                earlier,
+            )
+            _sleep(wait)
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
+# Failures of local I/O or transport, and answers that are missing, cut short or malformed.
+# A timeout already used all the time allowed, and a failed process usually has a cause
+# that stays (arguments, login, model), so neither is tried again.
+RETRY_CODES = frozenset(
+    {
+        "local_io",
+        "transport",
+        "missing_output",
+        "incomplete_response",
+        "invalid_response",
+        "invalid_json",
+        "schema_mismatch",
+        # An answer that fits the schema but breaks this tool's rules for generated text.
+        "invalid_output",
+    }
+)
+RETRY_WAIT_SECONDS = 15.0
+MAX_RETRY_WAIT_SECONDS = 300.0
+_sleep = time.sleep
+
+
+def retry_wait(error: GenAIError | OutputRuleError, attempt: int) -> float | None:
+    """Seconds to wait before trying again after failed attempt `attempt`; None for no retry."""
+    if not (getattr(error, "retryable", False) or error.code in RETRY_CODES):
+        return None
+    wait: float = min(RETRY_WAIT_SECONDS * 4.0 ** (attempt - 1), MAX_RETRY_WAIT_SECONDS)
+    asked = getattr(error, "retry_after_seconds", None)
+    if isinstance(asked, int | float) and not isinstance(asked, bool):
+        if asked > MAX_RETRY_WAIT_SECONDS:
+            # Asking again sooner than the provider said would only use up the attempts.
+            return None
+        wait = max(wait, float(asked))
+    return wait
+
+
+class OutputRuleError(ContextError):
+    """The AI's answer fits the schema but breaks the rules for generated text."""
+
+    code = "invalid_output"
+
+
+class _CallFailed(Exception):
+    """One provider call failed; the caller decides whether to try again."""
+
+    def __init__(self, error: GenAIError | OutputRuleError) -> None:
+        super().__init__(str(error))
+        self.error = error
+
+
+def _attempt(
+    config: ContextConfig,
+    connection: Profile,
+    request: GenerationRequest,
+    plan: Any,
+    writing: Any,
+    evidence: dict[str, Any],
+    images: list[Path],
+    sizes: tuple[str, int, bool],
+    usage_path: Path,
+    logger: logging.Logger,
+    *,
+    attempt: int,
+    on_usage: Callable[[dict[str, Any]], None] | None,
+    on_output: Callable[[dict[str, Any]], None] | None,
+) -> str:
+    """Call the provider once and journal the call, whether it succeeds or fails."""
+    payload, ordinary_chars, compact = sizes
     record: dict[str, Any] = {
         "id": uuid.uuid4().hex,
         "startedAt": utc_now(),
         "status": "started",
+        "attempt": attempt,
         "provider": connection.provider,
         "requestedModel": connection.model,
         "reasoningEffort": connection.reasoning_effort,
@@ -277,7 +388,13 @@ def generate_markdown(
         with Runtime(connection, profile_name=config.genai_profile) as runtime:
             result = runtime.generate(request)
         record.update(_record_fields(result.record))
-        markdown = render_context(writing, result.data)
+        try:
+            markdown = render_context(writing, result.data)
+        except ContextError as exc:
+            # The model may keep the rules when asked again.
+            record["status"] = "failed"
+            record["errorCode"] = OutputRuleError.code
+            raise _CallFailed(OutputRuleError(str(exc))) from exc
         record["status"] = "success"
         if on_output:
             # Validated structured output; templates can re-render it without another AI call.
@@ -288,9 +405,7 @@ def generate_markdown(
             record.update(_record_fields(exc.record))
         record["status"] = "timeout" if exc.code == "timeout" else "failed"
         record["errorCode"] = exc.code
-        raise ContextError(
-            f"Bridge generation failed ({exc.code}): {exc}; no automatic retry."
-        ) from exc
+        raise _CallFailed(exc) from exc
     except BaseException:
         record["status"] = "failed"
         raise
