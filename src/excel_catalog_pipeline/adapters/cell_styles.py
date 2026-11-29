@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import colorsys
 import copy
 import hashlib
 import re
@@ -11,7 +12,40 @@ from datetime import datetime, timedelta
 from typing import Any
 from xml.etree import ElementTree as ET
 
+from .sheet_parts import relationship_entries
+
 S = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+THEME_PATH = "xl/theme/theme1.xml"
+# Order of a color's theme attribute; the first four are not in the order of the theme part.
+THEME_SLOTS = (
+    "lt1",
+    "dk1",
+    "lt2",
+    "dk2",
+    "accent1",
+    "accent2",
+    "accent3",
+    "accent4",
+    "accent5",
+    "accent6",
+    "hlink",
+    "folHlink",
+)
+# Default palette of a color's indexed attribute; 64 and above are system colors.
+INDEXED_COLORS = re.findall(
+    r"[0-9A-F]{6}",
+    "000000 FFFFFF FF0000 00FF00 0000FF FFFF00 FF00FF 00FFFF "
+    "000000 FFFFFF FF0000 00FF00 0000FF FFFF00 FF00FF 00FFFF "
+    "800000 008000 000080 808000 800080 008080 C0C0C0 808080 "
+    "9999FF 993366 FFFFCC CCFFFF 660066 FF8080 0066CC CCCCFF "
+    "000080 FF00FF FFFF00 00FFFF 800080 800000 008080 0000FF "
+    "00CCFF CCFFFF CCFFCC FFFF99 99CCFF FF99CC CC99FF FFCC99 "
+    "3366FF 33CCCC 99CC00 FFCC00 FF9900 FF6600 666699 969696 "
+    "003366 339966 003300 333300 993300 993366 333399 333333",
+)
+# Theme colors of ordinary text and of hyperlinks, which do not mark a revision.
+PLAIN_THEME_COLORS = {"1", "10", "11"}
 
 # Built-in number formats that display dates or times (including East Asian locales).
 BUILTIN_DATE_IDS = set(range(14, 23)) | set(range(27, 37)) | {45, 46, 47} | set(range(50, 59))
@@ -200,6 +234,64 @@ def _color(element: ET.Element | None) -> str | None:
     return None
 
 
+def _hex(value: str | None) -> str | None:
+    text = (value or "")[-6:].upper()
+    return text if re.fullmatch(r"[0-9A-F]{6}", text) else None
+
+
+def _tinted(rgb: str, tint: float) -> str:
+    """Lighten (tint above 0) or darken a color by its luminance, as Excel does."""
+    red, green, blue = (int(rgb[index : index + 2], 16) / 255 for index in (0, 2, 4))
+    hue, light, saturation = colorsys.rgb_to_hls(red, green, blue)
+    light = light * (1 + tint) if tint < 0 else light * (1 - tint) + tint
+    parts = colorsys.hls_to_rgb(hue, min(1.0, max(0.0, light)), saturation)
+    return "".join(f"{round(part * 255):02X}" for part in parts)
+
+
+class Palette:
+    """Turn a saved color (RGB, theme with tint, or indexed) into six RGB hex digits."""
+
+    def __init__(self, theme: ET.Element | None = None, indexed: ET.Element | None = None) -> None:
+        self.theme: dict[str, str] = {}
+        scheme = theme.find(f"{A}themeElements/{A}clrScheme") if theme is not None else None
+        for slot in scheme if scheme is not None else []:
+            color = slot.find(A + "srgbClr")
+            system = slot.find(A + "sysClr")
+            value = _hex(
+                color.get("val")
+                if color is not None
+                else system.get("lastClr")
+                if system is not None
+                else None
+            )
+            if value:
+                self.theme[slot.tag.removeprefix(A)] = value
+        custom = [_hex(item.get("rgb")) for item in indexed] if indexed is not None else []
+        self.indexed = [
+            (custom[index] if index < len(custom) else None) or default
+            for index, default in enumerate(INDEXED_COLORS)
+        ]
+
+    def rgb(self, element: ET.Element | None) -> str | None:
+        """Six hex digits, or None for an automatic or unknown color."""
+        if element is None:
+            return None
+        value = _hex(element.get("rgb")) if element.get("rgb") else None
+        theme = element.get("theme") or ""
+        if value is None and theme.isdigit() and int(theme) < len(THEME_SLOTS):
+            value = self.theme.get(THEME_SLOTS[int(theme)])
+        indexed = element.get("indexed") or ""
+        if value is None and indexed.isdigit() and int(indexed) < len(self.indexed):
+            value = self.indexed[int(indexed)]
+        if value is None:
+            return None
+        try:
+            tint = float(element.get("tint", "0"))
+        except ValueError:
+            tint = 0.0
+        return _tinted(value, max(-1.0, min(1.0, tint))) if tint else value
+
+
 def element_bytes(element: ET.Element) -> bytes:
     """The element as XML, without the text that follows it (`tail`).
 
@@ -216,7 +308,7 @@ def element_bytes(element: ET.Element) -> bytes:
 class StyleTable:
     """Saved style definitions from xl/styles.xml; missing parts resolve to defaults."""
 
-    def __init__(self, root: ET.Element | None) -> None:
+    def __init__(self, root: ET.Element | None, theme: ET.Element | None = None) -> None:
         self.number_formats = {
             int(item.get("numFmtId", "-1")): item.get("formatCode", "")
             for item in _children(root, "numFmts")
@@ -234,20 +326,55 @@ class StyleTable:
         # Recently used colors change with editing alone; only the palette affects display.
         self.shared = [item for item in (indexed, table_styles) if item is not None]
         self.table_style_dxfs = dxf_references(table_styles) if table_styles is not None else set()
+        self.palette = Palette(theme, indexed)
+        self._marks: dict[int, tuple[bool, str | None]] = {}
         self._kinds: dict[int, str] = {}
         self._descriptions: dict[int, dict[str, Any]] = {}
         self._tokens: dict[int, str] = {}
 
     @classmethod
     def read(cls, archive: zipfile.ZipFile) -> StyleTable:
-        try:
-            raw = archive.read("xl/styles.xml")
-        except KeyError:
-            return cls(None)
-        try:
-            return cls(ET.fromstring(raw))
-        except ET.ParseError:
-            return cls(None)
+        def part(name: str) -> ET.Element | None:
+            try:
+                return ET.fromstring(archive.read(name))
+            except (KeyError, ET.ParseError):
+                return None
+
+        # The workbook names its theme part; the usual path is the fallback.
+        themes = [
+            target
+            for _, kind, target in relationship_entries(archive, "xl/workbook.xml")
+            if kind.endswith("/theme")
+        ]
+        return cls(part("xl/styles.xml"), part(themes[0] if themes else THEME_PATH))
+
+    def _color_text(self, element: ET.Element | None) -> str | None:
+        """`#RRGGBB` where the color resolves; otherwise how it was saved (theme or index)."""
+        rgb = self.palette.rgb(element)
+        return "#" + rgb if rgb else _color(element)
+
+    def font_marks(self, font: ET.Element | None) -> tuple[bool, str | None]:
+        """Whether a font or text run is struck through, and the RGB of an unusual text color.
+
+        Automatic and black text, the theme's text color and hyperlink colors give None.
+        """
+        if font is None:
+            return False, None
+        node = font.find(S + "strike")
+        strike = node is not None and node.get("val", "1") not in {"0", "false"}
+        color = font.find(S + "color")
+        if color is None or (color.get("theme") in PLAIN_THEME_COLORS and not color.get("tint")):
+            return strike, None
+        rgb = self.palette.rgb(color)
+        return strike, None if rgb in {None, "000000"} else rgb
+
+    def marks(self, index: int) -> tuple[bool, str | None]:
+        """`font_marks` of a cell style."""
+        if index not in self._marks:
+            xf = self._xf(index)
+            font = self._item(self.fonts, xf.get("fontId")) if xf is not None else None
+            self._marks[index] = self.font_marks(font)
+        return self._marks[index]
 
     def _xf(self, index: int) -> ET.Element | None:
         return self.cell_xfs[index] if 0 <= index < len(self.cell_xfs) else None
@@ -298,8 +425,10 @@ class StyleTable:
                         result[name] = True
                 if font.find(S + "u") is not None:
                     result["underline"] = True
-                color = _color(font.find(S + "color"))
-                if color and color not in {"theme1", "#000000", "indexed64"}:
+                saved = font.find(S + "color")
+                color = self._color_text(saved)
+                ordinary = saved is not None and saved.get("theme") == "1" and not saved.get("tint")
+                if color and not ordinary and color not in {"theme1", "#000000", "indexed64"}:
                     result["fontColor"] = color
                 size = font.find(S + "sz")
                 default_size = default_font.find(S + "sz") if default_font is not None else None
@@ -312,7 +441,7 @@ class StyleTable:
             fill = self._item(self.fills, xf.get("fillId"))
             pattern = fill.find(S + "patternFill") if fill is not None else None
             if pattern is not None and pattern.get("patternType") not in {None, "none", "gray125"}:
-                color = _color(pattern.find(S + "fgColor"))
+                color = self._color_text(pattern.find(S + "fgColor"))
                 kind = pattern.get("patternType")
                 result["fill"] = color if kind == "solid" and color else f"{kind}:{color or ''}"
             elif fill is not None and fill.find(S + "gradientFill") is not None:

@@ -571,7 +571,7 @@ def build_context(
                 # Without Excel, an empty sheet is found here instead of while rendering.
                 if not any(
                     evidence.get(key)
-                    for key in ("cells", "objects", "comments", "legacyShapes", "charts")
+                    for key in ("cells", "objects", "comments", "threads", "legacyShapes", "charts")
                 ):
                     raise SheetSkipError("Selected worksheet has no cells or shapes to describe")
                 evidence["renderingPolicy"] = TEXT_ONLY_POLICY

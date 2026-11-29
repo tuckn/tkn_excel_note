@@ -105,7 +105,7 @@ def test_export_frontmatter_quotes_dates_versions_and_path(environment, created,
     header = _header(book.with_name(book.name + ".md"))
     lines = header.splitlines()
     path = str(book.resolve())
-    assert {"type: ExcelExport", "title: Example title", 'schemaVersion: "1.1"'} <= set(lines)
+    assert {"type: ExcelExport", "title: Example title", 'schemaVersion: "2.0"'} <= set(lines)
     # Values keep their original precision and offsets; only the quoting is fixed.
     assert f'sourceCreated: "{created}"' in lines and f'sourceModified: "{modified}"' in lines
     assert re.search(r'^generatedAt: "\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}\+00:00"$', header, re.M)
@@ -115,7 +115,7 @@ def test_export_frontmatter_quotes_dates_versions_and_path(environment, created,
     assert re.search(r'^sourceSnapshotSha256: "[0-9a-f]{64}"$', header, re.M)
     # A YAML 1.1 loader with timestamp resolution must still read plain strings.
     loaded = yaml.safe_load(header)
-    assert loaded["schemaVersion"] == "1.1" and loaded["sourceFullPath"] == path
+    assert loaded["schemaVersion"] == "2.0" and loaded["sourceFullPath"] == path
     assert (loaded["sourceCreated"], loaded["sourceModified"]) == (created, modified)
     assert isinstance(loaded["generatedAt"], str) and loaded["subject"] == ""
 
@@ -144,20 +144,21 @@ def test_context_export_quotes_added_timestamps_and_fingerprint(environment):
         assert re.search(rf'^{key}: "[^"]+\+00:00"$', header, re.M), key
     for key in ("sourceSnapshotSha256", "contextSourceFingerprint"):
         assert re.search(rf'^{key}: "[0-9a-f]{{64}}"$', header, re.M), key
-    assert 'schemaVersion: "1.1"' in header.splitlines()
+    assert 'schemaVersion: "2.0"' in header.splitlines()
     assert re.search(r"^sourceFullPath: '[^']+'$", header, re.M)
     loaded = yaml.safe_load(header)
     assert all(isinstance(loaded[key], str) for key in ("updated", "contextGeneratedAt"))
 
 
-def test_context_export_skips_a_sheet_over_the_cell_limit(environment, monkeypatch):
+def test_context_export_keeps_the_text_of_a_sheet_over_the_cell_limit(environment, monkeypatch):
     config, book, calls = environment
     limited = replace(config, context=replace(config.context, max_cells=1))
     monkeypatch.setattr(cli, "load_config", lambda **kwargs: limited)
     assert cli.main(["--json", "export", str(book), "--context"]) == 0
     text = book.with_name(book.name + ".md").read_text(encoding="utf-8")
-    assert "Extraction skipped: Sheet exceeds generation.limits.max_cells (1)" in text
-    assert yaml.safe_load(text.split("---\n")[1])["extractedSheets"] == []
+    # The limit bounds what is sent to the AI; the text of the sheet is still extracted.
+    assert "- A1: Catalog entry | B1: 42" in text and "Extraction skipped" not in text
+    assert yaml.safe_load(text.split("---\n")[1])["extractedSheets"] == ["Data"]
     assert calls == []
 
 
@@ -294,7 +295,7 @@ def test_export_retains_long_text_and_formulas(environment):
     )
     assert cli.main(["--json", "export", str(book)]) == 0
     text = book.with_name(book.name + ".md").read_text(encoding="utf-8")
-    assert "X" * 20000 + "END" in text and "Formula: SUM(A2:A4)" in text
+    assert "A1: " + "X" * 20000 + "END | B1: 42 (`=SUM(A2:A4)`)" in text
 
 
 def test_folder_failure_reports_each_book_and_preserves_success(environment, capsys):
@@ -583,3 +584,302 @@ def test_export_works_where_the_junction_tag_is_undefined(environment, tmp_path,
     assert cli.main(arguments) == 0
     assert cli.main([*arguments, "--force"]) == 0
     assert (target / "book.xlsx.md").exists() and list(target.glob("img/*/*/*/001.png"))
+
+
+def _review(book):
+    from tests.helpers import create_review_workbook
+
+    return create_review_workbook(book)
+
+
+def test_export_shows_marks_tables_and_threads(environment):
+    _, book, _ = environment
+    _review(book)
+    assert cli.main(["--json", "export", str(book)]) == 0
+    text = book.with_name(book.name + ".md").read_text(encoding="utf-8")
+    assert yaml.safe_load(text.split("---\n")[1])["layout"] == "single"
+    body = text[text.index("#### Extracted Text") :]
+    assert "`~~text~~` is struck through" in body
+    assert "- A1: {color:FF0000}Title{/color}\n" in body
+    assert "\n\n**Table: Items (A3:C6)**\n\n| Row | No (A) | Item (B) | Note (C) |\n" in body
+    assert "| 5 | 2 | ~~gone~~ | ~~old~~{color:FF0000}new{/color} |\n" in body
+    assert "| 6 | 3 | {color:C04F15}themed{/color} | 2026-11-20 (`=TODAY()`) |\n\n" in body
+    assert (
+        "- Thread at B4 [resolved]: Reviewer One (2026-11-20T01:15Z): Check this\n"
+        "  Reply: Author Two (2026-11-21T00:02Z): Fixed\n- Comment at C5: Old note\n" in body
+    )
+    assert "Threaded comment" not in text and "example.com" not in text
+
+
+def test_no_marks_leaves_text_as_saved(environment):
+    _, book, _ = environment
+    _review(book)
+    assert cli.main(["--json", "export", str(book), "--no-marks"]) == 0
+    text = book.with_name(book.name + ".md").read_text(encoding="utf-8")
+    assert "| 5 | 2 | gone | oldnew |" in text and "- A1: Title\n" in text
+    assert "- A8: ~~tilde~~ {color:x} | B8: link" in text
+    assert "is struck through" not in text and "{color:FF0000}" not in text
+
+
+def test_split_layout_writes_an_index_and_a_folder(environment, capsys):
+    from tests.helpers import create_review_workbook
+
+    _, book, _ = environment
+    create_review_workbook(book, rows=40)
+    assert cli.main(["--json", "export", str(book), "--layout", "split"]) == 0
+    result = json.loads(capsys.readouterr().out)["results"][0]
+    index = book.with_name("book.xlsx.md")
+    folder = book.with_name("book.xlsx.d")
+    assert result["folderPath"] == str(folder)
+    assert sorted(path.relative_to(folder).as_posix() for path in folder.rglob("*.*")) == [
+        "changes.md",
+        "manifest.json",
+        "sheets/01_Data.md",
+        "tables/Items.jsonl",
+    ]
+    listed = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))["files"]
+    assert sorted(listed) == ["changes.md", "sheets/01_Data.md", "tables/Items.jsonl"]
+    text = index.read_text(encoding="utf-8")
+    assert yaml.safe_load(text.split("---\n")[1])["layout"] == "split"
+    assert "## Workbook Map" in text and "#### Extracted Text" not in text
+    assert "| # | Sheet | Characters | Tables | Struck | Colored | Comments |" in text
+    row = next(line for line in text.splitlines() if line.startswith("| 1 |"))
+    assert "[Data](book.xlsx.d/sheets/01_Data.md)" in row
+    assert "[Items](book.xlsx.d/tables/Items.jsonl) (40 rows) | 2 | 3 | 3 |" in row
+    sheet = (folder / "sheets" / "01_Data.md").read_text(encoding="utf-8")
+    assert sheet.startswith("# book.xlsx / Data\n\nIndex: [book.xlsx.md](../../book.xlsx.md)\n")
+    assert "- A1: {color:FF0000}Title{/color}" in sheet and "| 5 | 2 |" not in sheet
+    assert (
+        "**Table: Items (A3:C43)**\n\n40 rows; columns: No (A), Item (B), Note (C). "
+        "All rows, one JSON object per line: [Items.jsonl](../tables/Items.jsonl)" in sheet
+    )
+    records = [
+        json.loads(line)
+        for line in (folder / "tables" / "Items.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert records[0]["_range"] == "A3:C43" and len(records) == 41
+    assert records[2] == {"_row": 5, "No": "2", "Item": "~~gone~~", "Note": "~~old~~{color:FF0000}new{/color}"}
+    assert records[-1] == {"_row": 43, "No": "40", "Item": "filler"}
+    changes = (folder / "changes.md").read_text(encoding="utf-8")
+    assert "### Struck through\n\n- B5: ~~gone~~\n" in changes
+    assert "- Thread at B4 [resolved]: Reviewer One" in changes
+
+
+def test_split_layout_keeps_small_tables_in_the_sheet_file(environment):
+    _, book, _ = environment
+    _review(book)
+    assert cli.main(["--json", "export", str(book), "--layout", "split"]) == 0
+    folder = book.with_name("book.xlsx.d")
+    assert not (folder / "tables").exists()
+    assert "| 5 | 2 | ~~gone~~ |" in (folder / "sheets" / "01_Data.md").read_text(encoding="utf-8")
+
+
+def test_split_force_replaces_only_files_it_listed(environment, capsys):
+    from tests.helpers import create_review_workbook
+
+    _, book, _ = environment
+    create_review_workbook(book, rows=40)
+    arguments = ["--json", "export", str(book), "--layout", "split"]
+    assert cli.main(arguments) == 0
+    folder = book.with_name("book.xlsx.d")
+    # Without --force, neither the index nor the folder is replaced.
+    assert cli.main(arguments) == 1
+    kept = folder / "sheets" / "my notes.md"
+    kept.write_text("mine", encoding="utf-8")
+    _review(book)  # The table is small now, so its file is no longer written.
+    capsys.readouterr()
+    assert cli.main([*arguments, "--force"]) == 0
+    assert not (folder / "tables" / "Items.jsonl").exists()
+    assert kept.read_text(encoding="utf-8") == "mine"
+    listed = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))["files"]
+    assert sorted(listed) == ["changes.md", "sheets/01_Data.md"]
+    # A file that was edited after export wrote it stops the next export before any write.
+    sheet = folder / "sheets" / "01_Data.md"
+    sheet.write_text("edited by hand", encoding="utf-8")
+    index = book.with_name("book.xlsx.md").read_bytes()
+    capsys.readouterr()
+    assert cli.main([*arguments, "--force"]) == 1
+    message = json.loads(capsys.readouterr().out)["results"][0]["message"]
+    assert message.endswith("or that was changed since: sheets/01_Data.md")
+    assert sheet.read_text(encoding="utf-8") == "edited by hand"
+    assert book.with_name("book.xlsx.md").read_bytes() == index
+
+
+def test_split_force_keeps_an_obsolete_file_that_was_edited(environment):
+    from tests.helpers import create_review_workbook
+
+    _, book, _ = environment
+    create_review_workbook(book, rows=40)
+    arguments = ["--json", "export", str(book), "--layout", "split"]
+    assert cli.main(arguments) == 0
+    table = book.with_name("book.xlsx.d") / "tables" / "Items.jsonl"
+    table.write_text("edited by hand", encoding="utf-8")
+    _review(book)  # The table is small now; its file would be removed as obsolete.
+    assert cli.main([*arguments, "--force"]) == 0
+    assert table.read_text(encoding="utf-8") == "edited by hand"
+    listed = json.loads(table.parent.parent.joinpath("manifest.json").read_text(encoding="utf-8"))
+    assert sorted(listed["files"]) == ["changes.md", "sheets/01_Data.md"]
+
+
+def test_split_refuses_a_manifest_that_export_did_not_write(environment, capsys):
+    _, book, _ = environment
+    folder = book.with_name("book.xlsx.d")
+    folder.mkdir()
+    (folder / "manifest.json").write_text('{"files": {"changes.md": ["0"]}}', encoding="utf-8")
+    (folder / "changes.md").write_text("mine", encoding="utf-8")
+    arguments = ["--json", "export", str(book), "--layout", "split", "--force"]
+    assert cli.main(arguments) == 1
+    message = json.loads(capsys.readouterr().out)["results"][0]["message"]
+    assert "no manifest.json written by export" in message
+    assert (folder / "changes.md").read_text(encoding="utf-8") == "mine"
+
+
+def test_split_keeps_obsolete_files_when_the_index_cannot_be_replaced(environment, monkeypatch):
+    from tests.helpers import create_review_workbook
+
+    _, book, _ = environment
+    create_review_workbook(book, rows=40)
+    arguments = ["--json", "export", str(book), "--layout", "split"]
+    assert cli.main(arguments) == 0
+    folder = book.with_name("book.xlsx.d")
+    index = book.with_name("book.xlsx.md").read_bytes()
+    sheet = (folder / "sheets" / "01_Data.md").read_bytes()
+    _review(book)
+    real = export_module._unchanged_output
+    calls = []
+
+    def fail_late(target, previous):
+        calls.append(target)
+        if len(calls) == 3:  # The check just before the index is replaced.
+            raise export_module.ContextError("Export output changed during generation")
+        real(target, previous)
+
+    monkeypatch.setattr(export_module, "_unchanged_output", fail_late)
+    assert cli.main([*arguments, "--force"]) == 1
+    # The old index still finds the file it links to.
+    assert book.with_name("book.xlsx.md").read_bytes() == index
+    assert (folder / "tables" / "Items.jsonl").is_file()
+    # Files that were already replaced are put back, so they match the old index.
+    assert (folder / "sheets" / "01_Data.md").read_bytes() == sheet
+    monkeypatch.setattr(export_module, "_unchanged_output", real)
+    assert cli.main([*arguments, "--force"]) == 0
+    assert not (folder / "tables" / "Items.jsonl").exists()
+
+
+def test_split_names_avoid_reserved_names_and_escape_fragments():
+    from excel_catalog_pipeline.export_layout import link, safe_name
+
+    assert safe_name("CON", "table") == "CON_" and safe_name("com1", "table") == "com1_"
+    assert safe_name("Console", "table") == "Console" and safe_name('a<b>:"c"', "x") == "a b c"
+    assert safe_name("CON.release", "table") == "CON_.release"
+    assert link("a&amp;b", "a&amp;b.d/changes.md") == "[a&amp;b](a%26amp;b.d/changes.md)"
+    assert safe_name(" . ", "sheet") == "sheet"
+    assert link("Review #1", "book.d/sheets/01_Review #1.md") == (
+        "[Review #1](<book.d/sheets/01_Review %231.md>)"
+    )
+    assert link("50%", "a/50%.md") == "[50%](a/50%25.md)"
+
+
+def test_split_refuses_a_folder_without_a_manifest(environment, capsys):
+    _, book, _ = environment
+    folder = book.with_name("book.xlsx.d")
+    folder.mkdir()
+    (folder / "report.md").write_text("mine", encoding="utf-8")
+    arguments = ["--json", "export", str(book), "--layout", "split"]
+    assert cli.main(arguments) == 1
+    assert "use --force" in json.loads(capsys.readouterr().out)["results"][0]["message"]
+    assert cli.main([*arguments, "--force"]) == 1
+    assert "no manifest.json written by export" in json.loads(capsys.readouterr().out)["results"][0]["message"]
+    assert not book.with_name("book.xlsx.md").exists()
+    assert [path.name for path in folder.iterdir()] == ["report.md"]
+
+
+def test_split_dry_run_creates_nothing(environment):
+    _, book, _ = environment
+    assert cli.main(["--json", "export", str(book), "--layout", "split", "--dry-run"]) == 0
+    assert [path.name for path in book.parent.iterdir()] == ["book.xlsx"]
+
+
+def test_split_context_keeps_images_in_the_folder(environment, tmp_path):
+    _, book, calls = environment
+    target = tmp_path / "exports"
+    arguments = ["--json", "export", str(book), "--output-dir", str(target), "--context"]
+    assert cli.main([*arguments, "--layout", "split"]) == 0
+    folder = target / "book.xlsx.d"
+    assert calls == ["sheet", "workbook"]
+    assert not (target / "img").exists() and list(folder.glob("img/*/sheet-1/*/001.png"))
+    index = (target / "book.xlsx.md").read_text(encoding="utf-8")
+    assert "Workbook meaning." in index and "Sheet meaning." not in index
+    assert "| # | Sheet | Characters | Tables | Images | Struck | Colored | Comments |" in index
+    assert "| 1 | [Data](book.xlsx.d/sheets/01_Data.md) |" in index
+    sheet = (folder / "sheets" / "01_Data.md").read_text(encoding="utf-8")
+    assert "Sheet meaning." in sheet and "- A1: Catalog entry | B1: 42" in sheet
+    link = re.search(r"\]\((\.\./img/[^)]+/001\.png)\)", sheet)
+    assert link and (folder / "sheets" / link[1]).resolve().is_file()
+    assert "excel-catalog:" not in index + sheet
+
+
+def test_split_rejects_a_linked_folder(environment, tmp_path, capsys):
+    _, book, _ = environment
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    folder = book.with_name("book.xlsx.d")
+    try:
+        folder.symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("Symbolic links are not available")
+    assert cli.main(["--json", "export", str(book), "--layout", "split", "--force"]) == 1
+    message = json.loads(capsys.readouterr().out)["results"][0]["message"]
+    assert message == "Export folder must not be a symbolic link or junction"
+    assert not list(outside.iterdir())
+
+
+def test_split_force_follows_a_sheet_renamed_only_in_case(environment):
+
+    _, book, _ = environment
+    arguments = ["--json", "export", str(book), "--layout", "split"]
+    assert cli.main(arguments) == 0
+    folder = book.with_name("book.xlsx.d")
+    with zipfile.ZipFile(book) as archive:
+        workbook = archive.read("xl/workbook.xml").replace(b'name="Data"', b'name="DATA"')
+    book.write_bytes(rewrite_package(book.read_bytes(), {"xl/workbook.xml": workbook}))
+    assert cli.main([*arguments, "--force"]) == 0
+    listed = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))["files"]
+    assert sorted(listed) == ["changes.md", "sheets/01_DATA.md"]
+    names = [path.name for path in (folder / "sheets").iterdir()]
+    assert len(names) == 1 and names[0].casefold() == "01_data.md"
+    assert "# book.xlsx / DATA" in (folder / "sheets" / "01_DATA.md").read_text(encoding="utf-8")
+
+
+def test_failed_split_takes_back_only_files_it_still_recognizes(tmp_path):
+    folder = tmp_path / "book.xlsx.d"
+    earlier = {"sheets/a.md": "old a", "sheets/b.md": "old b"}
+    arguments = (folder, None, True)
+    export_module._finish_folder(
+        folder, earlier, export_module._write_folder(folder, earlier, *arguments[1:])
+    )
+    manifest = (folder / "manifest.json").read_bytes()
+    update = {"sheets/a.md": "new a", "sheets/b.md": "new b", "sheets/c.md": "new c"}
+    state = export_module._write_folder(folder, update, *arguments[1:])
+    # Someone saves one of the files before the export fails and is taken back.
+    (folder / "sheets" / "b.md").write_text("saved by someone", encoding="utf-8")
+    export_module._restore_folder(folder, state)
+    assert (folder / "sheets" / "a.md").read_text(encoding="utf-8") == "old a"
+    assert (folder / "sheets" / "b.md").read_text(encoding="utf-8") == "saved by someone"
+    assert not (folder / "sheets" / "c.md").exists()
+    # The record still allows both contents of the files, since one could not be taken back.
+    assert (folder / "manifest.json").read_bytes() != manifest
+    # When everything is taken back, the record from before the attempt is in place again.
+    (folder / "sheets" / "b.md").write_text("old b", encoding="utf-8")
+    before = (folder / "manifest.json").read_bytes()
+    state = export_module._write_folder(folder, update, *arguments[1:])
+    export_module._restore_folder(folder, state)
+    assert (folder / "manifest.json").read_bytes() == before
+    assert (folder / "sheets" / "a.md").read_text(encoding="utf-8") == "old a"
+    assert sorted(path.name for path in (folder / "sheets").iterdir()) == ["a.md", "b.md"]
+
+
+def test_split_links_escape_question_marks():
+    from excel_catalog_pipeline.export_layout import link
+
+    assert link("report?v1.md", "../../report?v1.md") == "[report?v1.md](../../report%3Fv1.md)"

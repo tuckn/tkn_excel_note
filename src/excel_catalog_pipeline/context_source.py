@@ -20,7 +20,8 @@ from .adapters.cell_styles import (
     used_style_indices,
     uses_1904_dates,
 )
-from .adapters.sheet_parts import chart_details, comments, legacy_shapes, rich_text
+from .adapters.sheet_parts import chart_details, discussions, legacy_shapes, rich_text
+from .adapters.sheet_text import cell_runs
 
 __all__ = [
     "ContextError",
@@ -224,6 +225,40 @@ def _content_part(content: bytes, styles: StyleTable) -> bytes:
     return ET.tostring(root) if changed else content
 
 
+REVISION_POLICY = (
+    "Text with strike in styles or richText is struck through in the workbook: read it as "
+    "deleted, not as current content. richText lists cells whose parts differ from the cell "
+    "style in strike or font color, as runs in order. threads holds threaded comments with "
+    "author, time (UTC) and replies in order; resolved is true for a thread marked as done."
+)
+
+
+def _partial_marks(
+    cell: ET.Element, shared: list[ET.Element], styles: StyleTable, date1904: bool
+) -> list[dict[str, Any]]:
+    """Runs of a cell whose strike or text color differs from the cell style, else nothing."""
+    if cell.get("t") not in {"s", "inlineStr"}:
+        return []
+    style = cell.get("s", "0")
+    base = styles.marks(int(style) if style.isdigit() else 0)
+    runs: list[tuple[str, tuple[bool, str | None]]] = []
+    for text, marks in cell_runs(cell, shared, styles, date1904=date1904):
+        if runs and runs[-1][1] == marks:
+            runs[-1] = (runs[-1][0] + text, marks)
+        elif text:
+            runs.append((text, marks))
+    if all(marks == base for _, marks in runs):
+        return []
+    return [
+        {
+            "text": text,
+            **({"strike": True} if strike else {}),
+            **({"fontColor": "#" + color} if color else {}),
+        }
+        for text, (strike, color) in runs
+    ]
+
+
 def extract_sheet(
     data: bytes,
     sheet: dict[str, str],
@@ -259,7 +294,11 @@ def extract_sheet(
         cells: list[dict[str, Any]] = []
         used_strings: dict[int, str] = {}
         cell_styles: set[int] = set()
+        rich: list[dict[str, Any]] = []
         for cell in root.iter(S + "c"):
+            partial = _partial_marks(cell, shared_entries, styles, date1904)
+            if partial:
+                rich.append({"cell": cell.get("r"), "runs": partial})
             value = cell.findtext(S + "v", "")
             kind = cell.get("t", "n")
             style = cell.get("s", "0")
@@ -392,9 +431,15 @@ def extract_sheet(
         }
         if described:
             result["styles"] = described
-        notes = comments(archive, sheet["part"])
+        threaded, notes = discussions(archive, sheet["part"])
         if notes:
             result["comments"] = notes
+        if threaded:
+            result["threads"] = threaded
+        if rich:
+            result["richText"] = rich
+        if threaded or rich or any(style.get("strike") for style in described.values()):
+            result["revisionPolicy"] = REVISION_POLICY
         if legacy:
             result["legacyShapes"] = legacy
         if include_charts:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import posixpath
 import re
 import zipfile
+from datetime import UTC, datetime
 from typing import Any
 from xml.etree import ElementTree as ET
 
@@ -15,7 +16,12 @@ X = "{http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing}"
 C = "{http://schemas.openxmlformats.org/drawingml/2006/chart}"
 V = "{urn:schemas-microsoft-com:vml}"
 XL = "{urn:schemas-microsoft-com:office:excel}"
+TC = "{http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments}"
 ANCHORS = {X + "twoCellAnchor", X + "oneCellAnchor", X + "absoluteAnchor"}
+A1 = re.compile(r"([A-Z]{1,3})(\d+)")
+# The note Excel saves beside a threaded comment starts with this notice, in English in
+# every display language, followed by the comment and its replies.
+THREAD_COPY_NOTICE = re.compile(r"\A\[Threaded comment\].*?\n\s*Comment:\s*\n", re.DOTALL)
 
 
 def rich_text(element: ET.Element) -> str:
@@ -78,8 +84,13 @@ def _anchor_cell(anchor: ET.Element) -> str | None:
         return None
 
 
-def comments(archive: zipfile.ZipFile, sheet_part: str) -> list[dict[str, str]]:
-    """Cell comments; threaded comments also keep a readable copy in this part."""
+def _notes(archive: zipfile.ZipFile, sheet_part: str) -> list[dict[str, str]]:
+    """Cell notes; the copy Excel keeps of a threaded comment also names its `thread`.
+
+    Excel saves each threaded comment a second time as a note, for versions that cannot
+    read threads. The note's author is `tc=` and the id of the thread, and its text
+    starts with a notice, which is left out here.
+    """
     result = []
     for _, kind, target in relationship_entries(archive, sheet_part):
         if not kind.endswith("/comments") or target not in archive.namelist():
@@ -88,12 +99,175 @@ def comments(archive: zipfile.ZipFile, sheet_part: str) -> list[dict[str, str]]:
             root = ET.fromstring(archive.read(target))
         except ET.ParseError:
             continue
+        authors = [node.text or "" for node in root.iter(S + "author")]
         for comment in root.iter(S + "comment"):
             text_node = comment.find(S + "text")
-            text = normalize_space(rich_text(text_node)) if text_node is not None else ""
-            if text:
-                result.append({"cell": str(comment.get("ref", "")), "text": text})
+            raw = rich_text(text_node) if text_node is not None else ""
+            author = comment.get("authorId", "")
+            name = authors[int(author)] if author.isdigit() and int(author) < len(authors) else ""
+            note = {"cell": str(comment.get("ref", ""))}
+            if name.startswith("tc="):
+                note["thread"] = name[3:].strip().casefold()
+                raw = THREAD_COPY_NOTICE.sub("", raw, count=1)
+            note["text"] = normalize_space(raw)
+            result.append(note)
     return result
+
+
+def _people(archive: zipfile.ZipFile) -> dict[str, str]:
+    """Display names of comment authors by id; account identifiers are never read."""
+    parts = [
+        target
+        for _, kind, target in relationship_entries(archive, "xl/workbook.xml")
+        if kind.endswith("/person")
+    ] or [
+        name
+        for name in archive.namelist()
+        if name.startswith("xl/persons/") and name.endswith(".xml")
+    ]
+    names: dict[str, str] = {}
+    for name in parts:
+        try:
+            root = ET.fromstring(archive.read(name))
+        except (KeyError, ET.ParseError):
+            continue
+        for person in root.iter(TC + "person"):
+            names[str(person.get("id", ""))] = normalize_space(person.get("displayName", ""))
+    return names
+
+
+def _thread_time(value: str) -> str:
+    """Saved comment time to the minute; Excel saves it in UTC without a zone."""
+    try:
+        moment = datetime.fromisoformat(value)
+    except ValueError:
+        return ""
+    if moment.tzinfo is not None:
+        moment = moment.astimezone(UTC)
+    return moment.strftime("%Y-%m-%dT%H:%MZ")
+
+
+def _threads(archive: zipfile.ZipFile, sheet_part: str) -> list[dict[str, Any]]:
+    """Threads with the `id` of their first comment; replies follow in saved order."""
+    result: list[dict[str, Any]] = []
+    names: dict[str, str] | None = None
+    for _, kind, target in relationship_entries(archive, sheet_part):
+        if not kind.endswith("/threadedComment") or target not in archive.namelist():
+            continue
+        try:
+            root = ET.fromstring(archive.read(target))
+        except ET.ParseError:
+            continue
+        if names is None:
+            names = _people(archive)
+        items = list(root.iter(TC + "threadedComment"))
+        parents = {str(item.get("id", "")): str(item.get("parentId") or "") for item in items}
+
+        def first_comment(identifier: str, parents: dict[str, str] = parents) -> str:
+            # A reply names the comment it answers, which may itself be a reply, may be
+            # saved after it, or may be missing; then the reply starts a thread.
+            seen = {identifier}
+            while (parent := parents.get(identifier, "")) in parents and parent not in seen:
+                seen.add(parent)
+                identifier = parent
+            return identifier
+
+        roots: dict[str, dict[str, Any]] = {}
+        for starting in (True, False):
+            for item in items:
+                identifier = str(item.get("id", ""))
+                start = first_comment(identifier)
+                if (start == identifier) != starting:
+                    continue
+                entry = {
+                    "author": names.get(str(item.get("personId", "")), ""),
+                    "time": _thread_time(str(item.get("dT", ""))),
+                    "text": normalize_space(item.findtext(TC + "text", "")),
+                }
+                if starting:
+                    thread = {
+                        "id": identifier,
+                        "cell": str(item.get("ref", "")),
+                        "resolved": item.get("done") in {"1", "true"},
+                        **entry,
+                        "replies": [],
+                    }
+                    roots[identifier] = thread
+                    result.append(thread)
+                elif start in roots:
+                    roots[start]["replies"].append(entry)
+    return [thread for thread in result if thread["text"] or thread["replies"]]
+
+
+def discussions(
+    archive: zipfile.ZipFile, sheet_part: str
+) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    """Threaded comments and cell notes of one worksheet, with each comment given once.
+
+    A thread has `cell`, `resolved` (marked as done), and the `author`, `time` and `text`
+    of its first comment and of each of its `replies`. The copy Excel keeps of a thread
+    as a note is left out; a copy whose thread cannot be read is given as a note.
+    """
+    found = _threads(archive, sheet_part)
+    notes = _notes(archive, sheet_part)
+    identifiers = {thread["id"].casefold() for thread in found}
+    copies: dict[str, str] = {}
+    for note in notes:
+        if "thread" in note:
+            copies.setdefault(note["thread"], note["cell"])
+    for thread in found:
+        # An older Excel moves only the note with its cell, so the note knows the place.
+        thread["cell"] = copies.get(thread.pop("id").casefold()) or thread["cell"]
+    return found, [
+        {"cell": note["cell"], "text": note["text"]}
+        for note in notes
+        if note["text"] and note.get("thread") not in identifiers
+    ]
+
+
+def table_parts(archive: zipfile.ZipFile, sheet_part: str) -> list[dict[str, Any]]:
+    """Excel tables (ListObjects) of one worksheet: name, range (1-based) and column names."""
+    result = []
+    for _, kind, target in relationship_entries(archive, sheet_part):
+        if not kind.endswith("/table") or target not in archive.namelist():
+            continue
+        try:
+            root = ET.fromstring(archive.read(target))
+        except ET.ParseError:
+            continue
+        first, _, last = str(root.get("ref", "")).partition(":")
+        start, end = _position(first), _position(last or first)
+        if start is None or end is None:
+            continue
+        try:
+            header = int(root.get("headerRowCount", "1"))
+            totals = int(root.get("totalsRowCount", "0"))
+        except ValueError:
+            continue
+        result.append(
+            {
+                "name": root.get("displayName") or root.get("name"),
+                "top": start[0],
+                "left": start[1],
+                "bottom": end[0],
+                "right": end[1],
+                "headerRows": max(0, header),
+                "totalsRows": max(0, totals),
+                "columns": [str(column.get("name", "")) for column in root.iter(S + "tableColumn")],
+            }
+        )
+    return result
+
+
+def _position(reference: str | None) -> tuple[int, int] | None:
+    """1-based (row, column) of an A1 reference."""
+    match = A1.fullmatch((reference or "").replace("$", ""))
+    if match is None:
+        return None
+    column = 0
+    for char in match[1]:
+        column = column * 26 + ord(char) - 64
+    return int(match[2]), column
 
 
 def legacy_shapes(

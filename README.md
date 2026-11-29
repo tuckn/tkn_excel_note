@@ -24,7 +24,7 @@ tkn-excel-note export "C:\path\to\移行手順.xlsx" --context
 ```markdown
 ---
 type: ExcelExport
-schemaVersion: "1.1"
+schemaVersion: "2.0"
 title: 移行手順
 author: Example User
 lastModifiedBy: Example Editor
@@ -60,12 +60,14 @@ contextStatus: current
 
 #### Extracted Text
 
-- B2: 移行手順
-- 正方形/長方形 3: データ複製（差分同期を2回実施）
+- B2: 移行手順 | D2: ~~2026-09-30~~ {color:FF0000}2026-10-07{/color}
+- Shape at C5: データ複製（差分同期を2回実施）
+- Thread at D2 [resolved]: Example Reviewer (2026-09-29T01:15Z): 実施日を確認してください
+  Reply: Example User (2026-09-30T00:02Z): 1週間延期しました
 
 ```
 
-`--context` を付けない場合は、AI を使わずに各シート内の「Extracted Text」（セル位置付きの値・数式・図形の文字）と「Workbook Map」（シートごとの範囲や図形数の表）だけを書き出します。
+`--context` を付けない場合は、AI を使わずに各シート内の「Extracted Text」（セル位置付きの値・数式・図形の文字・コメント、取り消し線と文字の色の印、Excel のテーブル）と「Workbook Map」（シートごとの範囲や図形数の表）だけを書き出します。
 
 ### 1.2. 2つの使い方
 
@@ -197,7 +199,11 @@ tkn-excel-note export "C:\path\to\book.xlsx"
 - Frontmatter：タイトル・作成者・最終更新者（`lastModifiedBy`）などの文書プロパティ、元ファイルのパス、元ファイルの内容のハッシュ値（`sourceSnapshotSha256`）、生成日時。
 - タイトルの下に、AI の説明がなく文字の抽出だけであることを示す1行（`No AI descriptions: …`）。`--context` で書き出した場合は置きません。
 - Workbook Map：シートごとの使用範囲、値のあるセル数、テーブル・図形・画像・グラフの数。
-- Extracted Text：セル位置付きの保存値、数式、読み取れる図形の文字。数式は再計算しません。
+- Extracted Text：セル位置付きの保存値、数式、読み取れる図形の文字、コメント。数式は再計算しません。
+  - 取り消し線の文字は `~~…~~`、既定以外の色の文字は `{color:RRGGBB}…{/color}` で示します（セルの一部だけの書式も示します）。この印を付けない場合は `--no-marks` を指定します。
+  - Excel のテーブルは、Excel の行番号と列の記号を付けた Markdown の表にします。
+  - スレッド形式のコメントは、書いた人・日時（UTC）・返信・解決済みか（`[resolved]`）を示します。
+  - 形式の詳細は「[ノートの形式](docs/reference/note-format.md)」を参照してください。
 
 出力先を指定する場合は `--output` を使います。
 
@@ -315,6 +321,30 @@ tkn-excel-note export "C:\path\to\book.xlsx" --context --force
 生成に失敗した場合や、処理中にブックか Markdown が変更された場合は、既存の Markdown を残します。
 `--force` で置き換えても、以前の `img/` の画像は削除しません。
 出力先にある代理ノート（`type: Excel`）は、`--force` を付けても置き換えません。
+
+### 3.7. 大きなブックを分けて書き出す
+
+シートや表が多く、1つの Markdown が AI のエージェントや人が一度に読める量を超える場合は、`--layout split` で分けて書き出します。
+
+```shell
+tkn-excel-note export "C:\path\to\book.xlsx" --layout split
+```
+
+Markdown は目次になり、同じ場所のフォルダ `<ファイル名>.d`（`book.xlsx.d`）に、シートごとのファイルを作成します。
+
+```text
+book.xlsx.md                 目次：Workbook Map、ブック要約、シートの一覧
+book.xlsx.d/
+  sheets/01_<シート名>.md    シートごと：AI の説明、Extracted Text
+  tables/<テーブル名>.jsonl  大きい表の全行（1行が1つの JSON）
+  changes.md                 取り消し線・色の付いた文字・コメントの一覧
+  img/                       出典画像（--context を付けた場合）
+  manifest.json              このコマンドが作成したファイルの一覧
+```
+
+- 目次のシートの一覧から、読むシートと表を選べます。一覧には、シートごとの文字数、表の名前と行数、取り消し線・色・コメントの件数を示します。
+- データが30行または8,000字を超える Excel のテーブルは、シートのファイルに載せず、`tables/` の JSONL に全行を書き出します。キーは列名で、`_row` が Excel の行番号です。
+- `--force` で書き出し直すと、目次と、前回このコマンドが書いたままのファイル（`manifest.json` に記録した内容のハッシュ値で確かめます）だけを置き換えます。フォルダに置いたほかのファイルは変更しません。書き出した後に手で変更したファイルがある場合と、`manifest.json` のないフォルダの場合は、書き込まずに `export-error` にします。
 
 書き出した Markdown（`type: ExcelExport`）は、`push` で Excel へ反映する対象になりません。
 Frontmatter の編集を Excel に反映したい場合は、次の同期を使います。
@@ -667,6 +697,8 @@ Python パッケージ名は `excel_catalog_pipeline` です。
 | --- | --- |
 | [cli.py](src/excel_catalog_pipeline/cli.py) | コマンドと引数の定義 |
 | [export.py](src/excel_catalog_pipeline/export.py) | `export` の書き出し |
+| [export_layout.py](src/excel_catalog_pipeline/export_layout.py) | `export` の本文と、分けて書き出すファイルの組み立て |
+| [adapters/sheet_text.py](src/excel_catalog_pipeline/adapters/sheet_text.py) | Extracted Text の抽出（`export` と `pull` で共通） |
 | [pipeline.py](src/excel_catalog_pipeline/pipeline.py) | `pull` / `push` などの同期処理 |
 | [ai_pull.py](src/excel_catalog_pipeline/ai_pull.py) | 同期と AI 生成の統合 |
 | [context.py](src/excel_catalog_pipeline/context.py) | シートの画像化と説明の生成 |

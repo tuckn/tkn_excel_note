@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import io
+import json
 import logging
 import os
 import re
@@ -10,7 +13,8 @@ import shutil
 import stat
 import tempfile
 import uuid
-from dataclasses import replace
+import zipfile
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -18,11 +22,13 @@ import yaml
 
 from .adapters.markdown import NoteError, _render_map, parse_note
 from .adapters.ooxml import inspect_workbook
+from .adapters.sheet_text import SheetText, TextOptions, read_sheet_blocks
 from .ai_pull import usage_totals
 from .config import ConfigError
 from .context import run_context
 from .context_provider import utc_now
-from .context_source import ContextError, SheetSkipError, extract_sheet, sheet_list
+from .context_source import ContextError, sheet_list
+from .export_layout import MANIFEST, SplitPlan, extraction_body, plan_split, split_note
 from .generation import resolve_generation
 from .models import Action, AppConfig, SourceConfig, WorkbookInfo
 from .note_frontmatter import NOTE_TYPE, ExportDumper
@@ -31,6 +37,9 @@ from .shared_read import read_shared
 from .sheet_layout import arrange_sheets, managed
 
 EXTENSIONS = {".xlsx", ".xlsm"}
+# Files export writes into the folder of a split note, besides images and the manifest.
+MANIFEST_GENERATOR = "tkn-excel-note export"
+GENERATED_FILE = re.compile(r"sheets/[^/\\]+\.md|tables/[^/\\]+\.jsonl|changes\.md")
 
 
 NO_CONTEXT_NOTICE = (
@@ -180,14 +189,29 @@ def _text(value: object) -> str:
     return str(value or "").replace("\r\n", "\n").replace("\r", "\n")
 
 
-def _render_note(info: WorkbookInfo, data: bytes, config: AppConfig, with_context: bool) -> str:
+@dataclass
+class _Rendered:
+    text: str  # the note with its managed markers
+    sheets: list[dict[str, str]]
+    texts: dict[str, SheetText]
+    plan: SplitPlan | None  # files of the folder, when the note is split
+
+
+def _render_note(
+    info: WorkbookInfo, data: bytes, with_context: bool, *, marks: bool = True, split: bool = False
+) -> _Rendered:
     sheets = sheet_list(data)
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        texts = read_sheet_blocks(
+            archive, sheets, TextOptions(marks=marks, line_breaks=True, tables=True)
+        )
+    plan = plan_split(sheets, texts) if split else None
     worksheet_names = [
         sheet["name"] for sheet in sheets if sheet["part"].startswith("xl/worksheets/")
     ]
     frontmatter: dict[str, Any] = {
         "type": "ExcelExport",
-        "schemaVersion": "1.1",
+        "schemaVersion": "2.0",
         "title": info.core.get("title") or info.path.stem,
         "subject": info.core.get("subject", ""),
         "author": info.core.get("creator", ""),
@@ -203,7 +227,10 @@ def _render_note(info: WorkbookInfo, data: bytes, config: AppConfig, with_contex
         "generatedAt": utc_now(),
         "generationMethod": "context" if with_context else "text",
         "contextStatus": "not-generated",
-        "extractedSheets": worksheet_names,
+        "layout": "split" if split else "single",
+        "extractedSheets": [
+            name for name in worksheet_names if texts[name].status != "unavailable"
+        ],
         "unsupportedSheets": [
             sheet["name"] for sheet in sheets if sheet["name"] not in worksheet_names
         ],
@@ -219,59 +246,308 @@ def _render_note(info: WorkbookInfo, data: bytes, config: AppConfig, with_contex
         "<!-- excel-catalog:end workbook-map -->",
         "",
     ]
-    skipped: list[str] = []
+    # Sheet files are two folders below the tables' folder.
+    files = plan.table_links("../") if plan is not None else None
     for sheet in sheets:
-        if not sheet["part"].startswith("xl/worksheets/"):
-            continue
-        try:
-            evidence = extract_sheet(
-                data,
-                sheet,
-                max_cells=config.context.max_cells,
-                max_objects=config.context.max_objects,
-            )
-        except SheetSkipError as exc:
-            skipped.append(sheet["name"])
-            lines.append(
-                managed("sheet-text-" + sheet["id"], "#### Extracted Text\n\nExtraction skipped: " + str(exc))
-            )
-            continue
-        lines.extend(
-            [
-                "<!-- excel-catalog:begin sheet-text-" + sheet["id"] + " -->",
-                "#### Extracted Text",
-                "",
-                "Saved cell values and formulas; no recalculation. Drawing text is included when readable.",
-                "",
-            ]
+        body = (
+            extraction_body(texts[sheet["name"]], marks=marks, files=files)
+            if sheet["name"] in worksheet_names
+            else "Extraction unavailable for this sheet type."
         )
-        for cell in evidence["cells"]:
-            text = _text(cell["text"]).replace("\n", "\n  ")
-            lines.append(f"- {cell['cell']}: {text}")
-            if cell["formula"] is not None:
-                lines.append("  Formula: " + _text(cell["formula"]).replace("\n", "\n  "))
-        for item in evidence["objects"]:
-            if item["text"]:
-                label = ", ".join(str(name) for name in item["names"] if name) or "Drawing"
-                lines.append("- " + label + ": " + _text(item["text"]).replace("\n", "\n  "))
-        for warning in evidence["warnings"]:
-            lines.append("- Extraction note: " + warning)
-        if not evidence["cells"] and not evidence["objects"]:
-            lines.append("No cell or drawing text extracted.")
-        lines.extend(["<!-- excel-catalog:end sheet-text-" + sheet["id"] + " -->", ""])
-    for sheet in sheets:
-        if sheet["name"] not in worksheet_names:
-            lines.append(
-                managed(
-                    "sheet-text-" + sheet["id"],
-                    "#### Extracted Text\n\nExtraction unavailable for this sheet type.",
-                )
-            )
-    frontmatter["extractedSheets"] = [name for name in worksheet_names if name not in skipped]
+        lines.extend([managed("sheet-text-" + sheet["id"], "#### Extracted Text\n\n" + body), ""])
     header = yaml.dump(
         frontmatter, Dumper=ExportDumper, allow_unicode=True, sort_keys=False, width=1000
     )
-    return "---\n" + header + "---\n\n" + arrange_sheets("\n".join(lines), sheets)
+    text = "---\n" + header + "---\n\n" + arrange_sheets("\n".join(lines), sheets)
+    return _Rendered(text, sheets, texts, plan)
+
+
+def _split_folder(target: Path) -> Path:
+    """Folder of a split export: the index name with `.d` in place of `.md`."""
+    return target.with_name(target.name[: -len(target.suffix)] + ".d")
+
+
+def _manifest(folder: Path) -> dict[str, set[str]] | None:
+    """SHA-256 values export recorded for each file it wrote into the folder.
+
+    None when the folder has no manifest that export wrote. Paths are case-folded, since
+    Windows folders take `Data.md` and `DATA.md` for one file. A file may have two values
+    while an export is under way: the one it had, and the one it is getting.
+    """
+    try:
+        saved = json.loads((folder / MANIFEST).read_text(encoding="utf-8"))
+        if saved["generator"] != MANIFEST_GENERATOR:
+            return None
+        known: dict[str, set[str]] = {}
+        for path, values in saved["files"].items():
+            known.setdefault(path.casefold(), set()).update(
+                value for value in values if isinstance(value, str)
+            )
+        return known
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def _as_written(folder: Path, path: str, known: dict[str, set[str]]) -> bool:
+    """Whether the file is still what export wrote; an absent file counts as such."""
+    target = folder / path
+    if _is_link(target) or _is_link(target.parent):
+        return False
+    if not target.exists():
+        return True
+    return target.is_file() and hashlib.sha256(target.read_bytes()).hexdigest() in known.get(
+        path.casefold(), ()
+    )
+
+
+def _guard_folder(
+    folder: Path, force: bool, root: Path | None, paths: list[str]
+) -> dict[str, set[str]]:
+    """Refuse a folder, or files in it, that export did not write or that changed since.
+
+    Returns what the folder's manifest records, for the files export may replace.
+    """
+    if _is_link(folder):
+        raise ContextError("Export folder must not be a symbolic link or junction")
+    if not folder.exists():
+        return {}
+    if not folder.is_dir():
+        raise ContextError("Export folder is blocked by a file: " + str(folder))
+    if not _within(folder, root):
+        raise ContextError("Export output escapes --output-dir through a link")
+    if not force:
+        raise ContextError("Export folder already exists; use --force to replace its files")
+    for name in ("sheets", "tables", "img", MANIFEST):
+        if _is_link(folder / name):
+            raise ContextError("Export folder must not hold symbolic links or junctions")
+    known = _manifest(folder)
+    if known is None:
+        if any(folder.iterdir()):
+            raise ContextError(
+                "Export folder has no manifest.json written by export, so its files may "
+                "not be from export; it was not changed"
+            )
+        return {}
+    for path in paths:
+        if not _as_written(folder, path, known):
+            raise ContextError(
+                "Export folder holds a file that export did not write, or that was changed "
+                "since: " + path
+            )
+    return known
+
+
+def _record(folder: Path, files: dict[str, list[str]]) -> None:
+    if _is_link(folder / MANIFEST):
+        raise ContextError("Export folder must not hold symbolic links or junctions")
+    temporary = folder / f".{MANIFEST}.{uuid.uuid4().hex}.tmp"
+    try:
+        temporary.write_text(
+            json.dumps(
+                {"schemaVersion": "1.0", "generator": MANIFEST_GENERATOR, "files": files},
+                ensure_ascii=False,
+                indent=2,
+                sort_keys=True,
+            )
+            + "\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        target = folder / MANIFEST
+        if target.exists():
+            temporary.replace(target)
+        else:
+            try:
+                _create(temporary, target, temporary.read_bytes())
+            except FileExistsError:
+                raise ContextError(
+                    "manifest.json appeared in the export folder during export; it was "
+                    "not replaced"
+                ) from None
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _file_hash(path: Path) -> str | None:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def _same_file(first: Path, second: Path) -> bool:
+    try:
+        return os.path.samefile(first, second)
+    except OSError:
+        return False
+
+
+def _create(temporary: Path, destination: Path, data: bytes) -> None:
+    """Put a complete new file in place; a file that appeared meanwhile is never replaced."""
+    try:
+        os.link(temporary, destination)
+    except FileExistsError:
+        raise
+    except OSError:
+        # No hard links on this file system: create the file itself, still exclusively.
+        with destination.open("xb") as stream:
+            try:
+                stream.write(data)
+            except BaseException:
+                # The file is this call's own, so an incomplete one is not left behind.
+                stream.close()
+                destination.unlink(missing_ok=True)
+                raise
+
+
+@dataclass
+class _FolderWrite:
+    """What a split export changed in its folder, to finish it or to take it back."""
+
+    known: dict[str, set[str]]  # the manifest before this export
+    names: dict[str, str] = field(default_factory=dict)  # case-folded path to saved path
+    replaced: dict[str, bytes] = field(default_factory=dict)  # earlier content by path
+    created: list[str] = field(default_factory=list)
+    written: dict[str, str] = field(default_factory=dict)  # SHA-256 this export wrote, by path
+
+
+def _saved_names(folder: Path) -> dict[str, str]:
+    """Paths as the manifest spells them, by case-folded path."""
+    try:
+        saved = json.loads((folder / MANIFEST).read_text(encoding="utf-8"))["files"]
+        return {path.casefold(): path for path in saved}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {}
+
+
+def _write_folder(
+    folder: Path, files: dict[str, str], root: Path | None, force: bool
+) -> _FolderWrite:
+    """Write the files of a split export; `_finish_folder` completes it.
+
+    The folder is checked again here, under the lock, because generation takes long.
+    """
+    state = _FolderWrite(_guard_folder(folder, force, root, list(files)))
+    folder.mkdir(exist_ok=True)
+    if _is_link(folder) or not _within(folder, root):
+        raise ContextError("Export output escapes --output-dir through a link")
+    home = folder.resolve()
+    state.names = _saved_names(folder) if state.known else {}
+    contents = {path: text.encode("utf-8") for path, text in files.items()}
+    # Record what each file is getting before writing it, beside what it had, so an
+    # interrupted export leaves no file that the next one would take for someone else's.
+    pending = {state.names.get(path, path): sorted(values) for path, values in state.known.items()}
+    for path, data in contents.items():
+        earlier = state.known.get(path.casefold(), set())
+        pending.pop(state.names.get(path.casefold(), path), None)
+        pending[path] = sorted({*earlier, hashlib.sha256(data).hexdigest()})
+    _record(folder, pending)
+    try:
+        for path, data in contents.items():
+            destination = folder / path
+            if _is_link(destination.parent):
+                raise ContextError("Export folder must not hold symbolic links or junctions")
+            destination.parent.mkdir(exist_ok=True)
+            if not destination.resolve().is_relative_to(home):
+                raise ContextError("Export files escape their folder")
+            if destination.exists():
+                if not _as_written(folder, path, state.known):
+                    raise ContextError("Export folder file changed during export: " + path)
+                state.replaced[path] = destination.read_bytes()
+            else:
+                state.created.append(path)
+            temporary = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.tmp")
+            try:
+                temporary.write_bytes(data)
+                if path in state.replaced:
+                    temporary.replace(destination)
+                else:
+                    try:
+                        _create(temporary, destination, data)
+                    except FileExistsError:
+                        state.created.remove(path)
+                        raise ContextError(
+                            "A file appeared in the export folder during export; it was "
+                            "not replaced: " + path
+                        ) from None
+                state.written[path] = hashlib.sha256(data).hexdigest()
+            finally:
+                temporary.unlink(missing_ok=True)
+    except BaseException:
+        _restore_folder(folder, state)
+        raise
+    return state
+
+
+def _restore_folder(folder: Path, state: _FolderWrite) -> None:
+    """Put the folder's files back as they were, when the export cannot be completed.
+
+    The index still describes the earlier files, so it must keep finding them. Only a
+    file that is still what this export wrote is taken back; one that someone saved
+    since is left as it is.
+    """
+    complete = True
+    for path, written in state.written.items():
+        target = folder / path
+        try:
+            if _is_link(target) or _file_hash(target) != written:
+                complete = False
+            elif path in state.replaced:
+                target.write_bytes(state.replaced[path])
+            else:
+                target.unlink()
+        except OSError:
+            complete = False
+    state.created.clear()
+    state.replaced.clear()
+    state.written.clear()
+    if complete:
+        # Nothing of this export is left, so the record is the earlier one again.
+        earlier = {
+            state.names.get(key, key): sorted(values) for key, values in state.known.items()
+        }
+        with contextlib.suppress(OSError, ContextError):
+            _record(folder, earlier)
+
+
+def _finish_folder(folder: Path, files: dict[str, str], state: _FolderWrite) -> None:
+    """After the index is in place: remove files only the earlier export wrote, and record.
+
+    They stay until now, so an index that could not be replaced still finds its files.
+    A file that was changed since export wrote it is left where it is.
+    """
+    current = [folder / path for path in files]
+    for key in state.known:
+        path = state.names.get(key, key)
+        stale = folder / path
+        if path in files or not (GENERATED_FILE.fullmatch(path) and stale.is_file()):
+            continue
+        # Where names differ only in case, the folder decides whether they are one file.
+        if any(_same_file(stale, other) for other in current):
+            continue
+        if _as_written(folder, path, state.known):
+            stale.unlink()
+    _record(
+        folder,
+        {path: [hashlib.sha256(text.encode("utf-8")).hexdigest()] for path, text in files.items()},
+    )
+
+
+def _described(working: Path) -> tuple[dict[str, str], dict[str, int]]:
+    """AI summary and number of source images of each described sheet, by sheet id."""
+    summaries: dict[str, str] = {}
+    images: dict[str, int] = {}
+    for evidence in sorted((working / "img").glob("*/sheet-*/*/evidence.json")):
+        key = evidence.parent.parent.name.removeprefix("sheet-")
+        try:
+            images[key] = len(json.loads(evidence.read_text(encoding="utf-8")).get("images") or [])
+            output = json.loads(evidence.with_name("output.json").read_text(encoding="utf-8"))
+            summary = output["data"]["summary"]
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+        if isinstance(summary, str):
+            summaries[key] = summary
+    return summaries, images
 
 
 def _plain_markdown(text: str) -> str:
@@ -325,7 +601,12 @@ def _publish(
     text: str,
     working: Path | None,
     root: Path | None = None,
+    *,
+    folder: Path | None = None,
+    files: dict[str, str] | None = None,
+    force: bool = False,
 ) -> None:
+    """Write the note; a split note also gets `files` and its images in `folder`."""
     if read_shared(book) != data:
         raise ContextError("Workbook changed during export; run export again")
     _unchanged_output(target, previous)
@@ -340,29 +621,76 @@ def _publish(
     try:
         with stream:
             _unchanged_output(target, previous)
-            if working is not None:
-                assets = target.parent / "img"
-                if _is_link(assets):
-                    raise ContextError(
-                        "Export assets directory must not be a symbolic link or junction"
-                    )
-                for generation in sorted((working / "img").glob("*/*/*")):
-                    if generation.is_dir():
-                        destination = target.parent / generation.relative_to(working)
-                        if not destination.resolve().is_relative_to(assets.resolve()):
-                            raise ContextError("Export assets escape their output directory")
-                        shutil.copytree(generation, destination)
-            temporary = target.with_name("." + target.name + "." + uuid.uuid4().hex + ".tmp")
+            home = target.parent
+            state: _FolderWrite | None = None
             try:
-                temporary.write_text(_plain_markdown(text), encoding="utf-8", newline="\n")
-                if read_shared(book) != data:
-                    raise ContextError("Workbook changed before export publication")
-                _unchanged_output(target, previous)
-                temporary.replace(target)
-            finally:
-                temporary.unlink(missing_ok=True)
+                if folder is not None:
+                    # The files and their record come first: a failure after this leaves
+                    # a folder that the next export still recognizes as its own.
+                    state = _write_folder(folder, files or {}, root, force)
+                    home = folder
+                if working is not None:
+                    assets = home / "img"
+                    if _is_link(assets):
+                        raise ContextError(
+                            "Export assets directory must not be a symbolic link or junction"
+                        )
+                    for generation in sorted((working / "img").glob("*/*/*")):
+                        if generation.is_dir():
+                            destination = home / generation.relative_to(working)
+                            if not destination.resolve().is_relative_to(assets.resolve()):
+                                raise ContextError("Export assets escape their output directory")
+                            shutil.copytree(generation, destination)
+                temporary = target.with_name("." + target.name + "." + uuid.uuid4().hex + ".tmp")
+                try:
+                    temporary.write_text(_plain_markdown(text), encoding="utf-8", newline="\n")
+                    if read_shared(book) != data:
+                        raise ContextError("Workbook changed before export publication")
+                    _unchanged_output(target, previous)
+                    temporary.replace(target)
+                finally:
+                    temporary.unlink(missing_ok=True)
+            except BaseException:
+                # The index was not replaced, so its folder goes back to what it describes.
+                if folder is not None and state is not None:
+                    _restore_folder(folder, state)
+                raise
+            if folder is not None and state is not None:
+                _finish_folder(folder, files or {}, state)
     finally:
         lock.unlink(missing_ok=True)
+
+
+def _finish(
+    book: Path,
+    data: bytes,
+    target: Path,
+    previous: bytes | None,
+    text: str,
+    working: Path | None,
+    root: Path | None,
+    folder: Path | None,
+    rendered: _Rendered,
+    force: bool,
+) -> None:
+    """Publish the note as one file, or as an index with the files of its folder."""
+    files = None
+    if folder is not None and rendered.plan is not None:
+        summaries, images = _described(working) if working is not None else ({}, {})
+        text, files = split_note(
+            text,
+            book=book.name,
+            index_name=target.name,
+            folder=folder.name,
+            sheets=rendered.sheets,
+            texts=rendered.texts,
+            plan=rendered.plan,
+            summaries=summaries,
+            images=images,
+        )
+    _publish(
+        book, data, target, previous, text, working, root, folder=folder, files=files, force=force
+    )
 
 
 def run_export(
@@ -376,12 +704,17 @@ def run_export(
     force: bool,
     logger: logging.Logger,
     output_dir: Path | None = None,
+    marks: bool = True,
+    layout: str = "single",
     generator: str | None = None,
     prompt_profile: str | None = None,
     reference_texts: tuple[str, ...] = (),
     reference_files: tuple[Path, ...] = (),
     no_reference: bool = False,
 ) -> dict[str, Any]:
+    if layout not in {"single", "split"}:
+        raise ConfigError(f"Unknown export layout: {layout!r}")
+    split = layout == "split"
     if with_context:
         config = replace(
             config,
@@ -403,8 +736,12 @@ def run_export(
             status="export-error", source_root_id="", source_path=str(book), note_path=str(target)
         )
         actions.append(action)
+        folder = _split_folder(target) if split else None
+        if folder is not None:
+            action.details["folderPath"] = str(folder)
         try:
-            previous = _guard_output(target, force, root, assets=with_context)
+            # A split note keeps its images in its folder, not beside the note.
+            previous = _guard_output(target, force, root, assets=with_context and not split)
             data = read_shared(book)
             source = SourceConfig(
                 "export", book.parent, ("*.xlsx", "*.xlsm"), target.parent, single_workbook=book
@@ -414,7 +751,11 @@ def run_export(
                 raise ContextError("Cannot read workbook: " + " | ".join(info.warnings))
             if read_shared(book) != data:
                 raise ContextError("Workbook changed while preparing export")
-            preview = _render_note(info, data, config, with_context)
+            rendered = _render_note(info, data, with_context, marks=marks, split=split)
+            preview = rendered.text
+            if folder is not None and rendered.plan is not None:
+                planned = [*rendered.plan.sheets.values(), *rendered.plan.files, "changes.md"]
+                _guard_folder(folder, force, root, planned)
             if dry_run:
                 if with_context:
                     virtual = target.parent / (".export-preview-" + uuid.uuid4().hex)
@@ -462,7 +803,7 @@ def run_export(
                                 if item["status"] == "error"
                             )
                         )
-                    _publish(
+                    _finish(
                         book,
                         data,
                         target,
@@ -470,10 +811,15 @@ def run_export(
                         (working / target.name).read_text(encoding="utf-8"),
                         working,
                         root,
+                        folder,
+                        rendered,
+                        force,
                     )
                 action.status = "exported"
             else:
-                _publish(book, data, target, previous, preview, None, root)
+                _finish(
+                    book, data, target, previous, preview, None, root, folder, rendered, force
+                )
                 action.status = "exported"
             logger.info("[%s] %s -> %s", action.status, book, target)
         except Exception as exc:

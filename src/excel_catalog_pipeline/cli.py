@@ -336,6 +336,19 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Replace an existing Markdown after complete generation; previous assets are kept.",
     )
+    export.add_argument(
+        "--layout",
+        choices=("single", "split"),
+        default="single",
+        help="single: one Markdown file (default). split: an index, with one file per sheet "
+        "and per large table in the folder <output name>.d beside it.",
+    )
+    export.add_argument(
+        "--no-marks",
+        action="store_true",
+        help="Leave out the marks of struck-through and colored text (~~text~~ and "
+        "{color:RRGGBB}text{/color}).",
+    )
 
     _add_generation_options(export)
 
@@ -727,6 +740,8 @@ def _execute(
                 args.input_path,
                 output=args.output,
                 output_dir=args.output_dir,
+                marks=not args.no_marks,
+                layout=args.layout,
                 with_context=args.context,
                 sheet_names=args.sheet,
                 dry_run=args.dry_run,

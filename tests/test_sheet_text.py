@@ -464,3 +464,432 @@ def test_conditional_and_signed_sections_decide_date_display() -> None:
     assert format_kind(177, signed, 5) == "number"
     assert format_kind(177, signed, -5) == "date"
     assert applied_section('"a;b"0;[Red]0', -1) == "[Red]0"
+
+
+def _review_blocks(tmp_path: Path, **options: bool):
+    from excel_catalog_pipeline.adapters.sheet_text import TextOptions, read_sheet_blocks
+    from tests.helpers import create_review_workbook
+
+    book = create_review_workbook(tmp_path / "review.xlsx")
+    data = book.read_bytes()
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        return data, read_sheet_blocks(archive, sheet_list(data), TextOptions(**options))["Data"]
+
+
+def test_marks_cover_whole_cells_parts_of_cells_and_theme_colors(tmp_path: Path) -> None:
+    from excel_catalog_pipeline.adapters.sheet_text import table_markdown
+
+    _, text = _review_blocks(tmp_path, marks=True, line_breaks=True, tables=True)
+    lines = [line for line in text.lines if isinstance(line, str)]
+    table = next(line for line in text.lines if not isinstance(line, str))
+    assert lines[0] == "A1: {color:FF0000}Title{/color}"
+    # Text that only looks like a mark is escaped; the hyperlink color is not a mark.
+    assert lines[-1] == r"A8: \~\~tilde\~\~ \{color:x} | B8: link"
+    assert (table.name, table.area) == ("Items", "A3:C6")
+    assert table.columns == [("A", "No"), ("B", "Item"), ("C", "Note")]
+    assert table_markdown(table).splitlines()[2:] == [
+        "| Row | No (A) | Item (B) | Note (C) |",
+        "| ---: | --- | --- | --- |",
+        r"| 4 | 1 | line1<br>line2 | a\|b |",
+        # The run without properties keeps the strike of its cell; the red run drops it.
+        "| 5 | 2 | ~~gone~~ | ~~old~~{color:FF0000}new{/color} |",
+        "| 6 | 3 | {color:C04F15}themed{/color} | 2026-11-20 (`=TODAY()`) |",
+    ]
+    # Cells of the table leave the cell lines; the cell beside it stays.
+    assert "D3: side" in lines and not any("line1" in line or "gone" in line for line in lines)
+    assert [cell for cell, _ in text.struck] == ["B5", "C5"]
+    assert [cell for cell, _ in text.colored] == ["A1", "C5", "B6"]
+
+
+def test_threads_name_author_time_replies_and_resolution(tmp_path: Path) -> None:
+    data, text = _review_blocks(tmp_path)
+    assert text.discussions == [
+        "Thread at B4 [resolved]: Reviewer One (2026-11-20T01:15Z): Check this\n"
+        "Reply: Author Two (2026-11-21T00:02Z): Fixed",
+        "Comment at C5: Old note",
+        # A copy whose thread cannot be read is kept, without the notice Excel adds.
+        "Comment at A1: Orphan copy",
+    ]
+    # Account identifiers of the authors are never read.
+    assert "example.com" not in repr(text)
+    # Proxy notes show the same threads; marks, <br> and tables stay out of them.
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        sheets = [{"name": "Data", "path": "xl/worksheets/sheet1.xml"}]
+        pulled = read_sheet_text(archive, sheets, 100000)["Data"]
+    assert pulled[0] == "A1: Title" and "B4: line1 line2" in pulled[2]
+    assert "A5: 2 | B5: gone | C5: oldnew" in pulled
+    assert pulled[-3:] == text.discussions
+    assert not any("Threaded comment" in line or "~~gone" in line for line in pulled)
+
+
+def test_options_off_keep_plain_cell_lines(tmp_path: Path) -> None:
+    _, text = _review_blocks(tmp_path)
+    assert all(isinstance(line, str) for line in text.lines)
+    assert "A5: 2 | B5: gone | C5: oldnew" in text.lines
+    assert "A4: 1 | B4: line1 line2 | C4: a|b" in text.lines
+    assert not text.struck and not text.colored
+
+
+def test_table_records_keep_rows_keys_and_formulas(tmp_path: Path) -> None:
+    from excel_catalog_pipeline.adapters.sheet_text import table_records
+
+    _, text = _review_blocks(tmp_path, marks=True, line_breaks=True, tables=True)
+    table = next(line for line in text.lines if not isinstance(line, str))
+    records = table_records(table, "Data")
+    assert records[0] == {
+        "_table": "Items",
+        "_sheet": "Data",
+        "_range": "A3:C6",
+        "_columns": {"No": "A", "Item": "B", "Note": "C"},
+    }
+    assert records[1] == {"_row": 4, "No": "1", "Item": "line1\nline2", "Note": "a|b"}
+    assert records[3] == {
+        "_row": 6,
+        "No": "3",
+        "Item": "{color:C04F15}themed{/color}",
+        "Note": "2026-11-20",
+        "_formulas": {"Note": "=TODAY()"},
+    }
+
+
+def test_marks_hug_text_and_close_at_line_breaks() -> None:
+    from excel_catalog_pipeline.adapters.sheet_text import TextOptions, marked_text
+
+    options = TextOptions(marks=True, line_breaks=True)
+    struck, red = (True, None), (False, "FF0000")
+    assert marked_text([(" old text ", struck), ("new", red)], options) == (
+        "~~old text~~ {color:FF0000}new{/color}",
+        True,
+        True,
+    )
+    assert marked_text([("a\nb", struck)], options)[0] == "~~a~~<br>~~b~~"
+    assert marked_text([("a", (True, "FF0000")), (" b", (True, "0000FF"))], options)[0] == (
+        "~~{color:FF0000}a{/color} {color:0000FF}b{/color}~~"
+    )
+    assert marked_text([("a <br> b\n", (False, None))], TextOptions())[0] == "a <br> b"
+    assert marked_text([("a <br> b", (False, None))], options)[0] == "a &lt;br> b"
+    assert marked_text([("  \n ", struck)], options) == ("", False, False)
+
+
+def test_palette_resolves_theme_tint_and_indexed_colors() -> None:
+    from xml.etree import ElementTree as ET
+
+    from excel_catalog_pipeline.adapters.cell_styles import Palette, StyleTable
+
+    theme = ET.fromstring(
+        '<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+        "<a:themeElements><a:clrScheme>"
+        '<a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1>'
+        '<a:lt1><a:srgbClr val="FFFFFF"/></a:lt1><a:dk2><a:srgbClr val="0E2841"/></a:dk2>'
+        '<a:lt2><a:srgbClr val="E8E8E8"/></a:lt2><a:accent1><a:srgbClr val="156082"/></a:accent1>'
+        '<a:accent2><a:srgbClr val="E97132"/></a:accent2>'
+        "</a:clrScheme></a:themeElements></a:theme>"
+    )
+    palette = Palette(theme)
+
+    def color(**attributes: str) -> str | None:
+        return palette.rgb(ET.Element("color", attributes))
+
+    # The theme attribute counts light 1 before dark 1, unlike the theme part.
+    assert (color(theme="0"), color(theme="1"), color(theme="5")) == ("FFFFFF", "000000", "E97132")
+    assert color(theme="5", tint="-0.249977111117893") == "C04F15"
+    assert color(theme="1", tint="0.5") == "808080"
+    assert (color(indexed="10"), color(indexed="64"), color(auto="1")) == ("FF0000", None, None)
+    assert color(rgb="FF00B050") == "00B050" and color(theme="9") is None
+    # Without a theme part, the style description keeps the saved form of the color.
+    styles = StyleTable(
+        ET.fromstring(
+            f'<styleSheet xmlns="{MAIN}"><fonts><font/><font><color theme="5"/></font></fonts>'
+            '<cellXfs><xf fontId="0"/><xf fontId="1"/></cellXfs></styleSheet>'
+        )
+    )
+    assert styles.describe(1) == {"fontColor": "theme5"} and styles.marks(1) == (False, None)
+
+
+def test_evidence_gives_threads_partial_marks_and_resolved_colors(tmp_path: Path) -> None:
+    from excel_catalog_pipeline.context_source import REVISION_POLICY
+    from tests.helpers import create_review_workbook
+
+    data = create_review_workbook(tmp_path / "review.xlsx").read_bytes()
+    evidence = extract_sheet(data, sheet_list(data)[0], max_cells=None, max_objects=10)
+    assert evidence["threads"] == [
+        {
+            "cell": "B4",
+            "resolved": True,
+            "author": "Reviewer One",
+            "time": "2026-11-20T01:15Z",
+            "text": "Check this",
+            "replies": [{"author": "Author Two", "time": "2026-11-21T00:02Z", "text": "Fixed"}],
+        }
+    ]
+    # The copy Excel keeps of the thread is not sent a second time.
+    assert [item["cell"] for item in evidence["comments"]] == ["C5", "A1"]
+    assert evidence["richText"] == [
+        {
+            "cell": "C5",
+            "runs": [{"text": "old", "strike": True}, {"text": "new", "fontColor": "#FF0000"}],
+        }
+    ]
+    assert evidence["styles"]["1"] == {"strike": True}
+    assert evidence["styles"]["3"] == {"fontColor": "#C04F15"}
+    assert evidence["revisionPolicy"] == REVISION_POLICY
+    # A sheet without marks or threads gets no policy, so its evidence stays as it was.
+    plain = create_workbook(tmp_path / "plain.xlsx").read_bytes()
+    plain_evidence = extract_sheet(plain, sheet_list(plain)[0], max_cells=None, max_objects=10)
+    assert not {"threads", "richText", "revisionPolicy"} & set(plain_evidence)
+
+
+def _table_book(tmp_path: Path, rows: str, *, columns: str = "ABC", extra: dict | None = None):
+    """Blocks of a workbook whose table `T` covers A1:<last column>9, read with every option."""
+    from excel_catalog_pipeline.adapters.sheet_text import TextOptions, read_sheet_blocks
+
+    names = "".join(f'<tableColumn id="{index}" name="{name}"/>' for index, name in enumerate(columns, 1))
+    data = rewrite_package(
+        create_workbook(tmp_path / "table.xlsx").read_bytes(),
+        {
+            "xl/styles.xml": (
+                f'<styleSheet xmlns="{MAIN}"><fonts><font/><font><strike/></font></fonts>'
+                '<cellXfs><xf fontId="0"/><xf fontId="1"/></cellXfs></styleSheet>'
+            ).encode(),
+            "xl/worksheets/sheet1.xml": (
+                f'<worksheet xmlns="{MAIN}" xmlns:r="{REL}"><sheetData>{rows}</sheetData>'
+                '<tableParts count="1"><tablePart r:id="table"/></tableParts></worksheet>'
+            ).encode(),
+            "xl/worksheets/_rels/sheet1.xml.rels": (
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                f'<Relationship Id="table" Type="{REL}/table" Target="../tables/table1.xml"/>'
+                "</Relationships>"
+            ).encode(),
+            "xl/tables/table1.xml": (
+                f'<table xmlns="{MAIN}" id="1" name="T" displayName="T" ref="A1:{columns[-1]}9">'
+                f'<tableColumns count="{len(columns)}">{names}</tableColumns></table>'
+            ).encode(),
+            **(extra or {}),
+        },
+    )
+    options = TextOptions(marks=True, line_breaks=True, tables=True)
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        text = read_sheet_blocks(archive, sheet_list(data), options)["Data"]
+    return data, text
+
+
+def _inline(reference: str, text: str, style: int = 0) -> str:
+    return f'<c r="{reference}" s="{style}" t="inlineStr"><is><t>{text}</t></is></c>'
+
+
+def test_table_headers_keep_marks_and_record_keys_stay_distinct(tmp_path: Path) -> None:
+    from excel_catalog_pipeline.adapters.sheet_text import table_markdown, table_records
+
+    rows = (
+        f'<row r="1">{_inline("A1", "Name [C]")}{_inline("B1", "Name", 1)}{_inline("C1", "Name")}</row>'
+        f'<row r="2">{_inline("A2", "a")}{_inline("B2", "b")}{_inline("C2", "c")}</row>'
+    )
+    _, text = _table_book(tmp_path, rows)
+    table = text.lines[0]
+    # The struck-through header shows its mark; the keys of the records do not.
+    assert table_markdown(table).splitlines()[2] == "| Row | Name [C] (A) | ~~Name~~ (B) | Name (C) |"
+    records = table_records(table, "Data")
+    assert records[0]["_columns"] == {"Name [C]": "A", "Name": "B", "Name [C] [C]": "C"}
+    assert records[1] == {"_row": 2, "Name [C]": "a", "Name": "b", "Name [C] [C]": "c"}
+    assert text.struck == [("B1", "~~Name~~")]
+
+
+def test_formulas_keep_their_spaces_and_fold_only_line_breaks(tmp_path: Path) -> None:
+    from excel_catalog_pipeline.adapters.sheet_text import table_records
+
+    rows = (
+        f'<row r="1">{_inline("A1", "x")}{_inline("B1", "y")}{_inline("C1", "z")}</row>'
+        '<row r="2"><c r="A2" t="str"><f>CONCAT("a  b",\n "c")</f><v>a  bc</v></c></row>'
+    )
+    _, text = _table_book(tmp_path, rows)
+    table = text.lines[0]
+    assert table.rows[0].cells[0] == 'a bc (`=CONCAT("a  b", "c")`)'
+    assert table_records(table, "Data")[1]["_formulas"] == {"x": '=CONCAT("a  b",\n "c")'}
+
+
+def test_table_rows_are_found_without_row_numbers_and_empty_rows_are_left_out(
+    tmp_path: Path,
+) -> None:
+    rows = (
+        f'<row>{_inline("A1", "x")}{_inline("B1", "y")}{_inline("C1", "z")}</row>'
+        '<row><c r="A2"><v>1</v></c></row><row><c><v>2</v></c><c><v>3</v></c></row>'
+        '<row r="9"><c r="C9"><v>4</v></c></row>'
+    )
+    _, text = _table_book(tmp_path, rows)
+    table = text.lines[0]
+    # Rows 4 to 8 of the table's range hold nothing and take no lines.
+    assert [(row.number, row.values) for row in table.rows] == [
+        (2, ["1", "", ""]),
+        (3, ["2", "3", ""]),
+        (9, ["", "", "4"]),
+    ]
+    assert len(text.lines) == 1
+
+
+def _threaded(tmp_path: Path, threads_xml: str, comments_xml: str):
+    from excel_catalog_pipeline.adapters.sheet_parts import discussions
+
+    data = rewrite_package(
+        create_workbook(tmp_path / "threads.xlsx").read_bytes(),
+        {
+            "xl/worksheets/_rels/sheet1.xml.rels": (
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                f'<Relationship Id="notes" Type="{REL}/comments" Target="../comments1.xml"/>'
+                '<Relationship Id="threads" Type="http://schemas.microsoft.com/office/2017/10/'
+                'relationships/threadedComment" Target="../threadedComments/threadedComment1.xml"/>'
+                "</Relationships>"
+            ).encode(),
+            "xl/threadedComments/threadedComment1.xml": (
+                '<ThreadedComments xmlns="http://schemas.microsoft.com/office/spreadsheetml/2018/'
+                f'threadedcomments">{threads_xml}</ThreadedComments>'
+            ).encode(),
+            "xl/comments1.xml": f'<comments xmlns="{MAIN}">{comments_xml}</comments>'.encode(),
+        },
+    )
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        return discussions(archive, "xl/worksheets/sheet1.xml")
+
+
+def test_replies_join_their_thread_even_when_saved_first(tmp_path: Path) -> None:
+    found, notes = _threaded(
+        tmp_path,
+        '<threadedComment ref="A1" id="{R}" parentId="{T}"><text>answer</text></threadedComment>'
+        '<threadedComment ref="A1" id="{T}"><text>question</text></threadedComment>'
+        '<threadedComment ref="B1" id="{L}" parentId="{GONE}"><text>lost</text></threadedComment>',
+        "",
+    )
+    assert [(thread["cell"], thread["text"]) for thread in found] == [
+        ("A1", "question"),
+        ("B1", "lost"),  # A reply whose comment is missing is shown as a thread of its own.
+    ]
+    assert found[0]["replies"] == [{"author": "", "time": "", "text": "answer"}]
+    assert notes == [] and "id" not in found[0]
+
+
+def test_thread_copies_are_matched_by_thread_not_by_cell_or_text(tmp_path: Path) -> None:
+    notice = "[Threaded comment]\n\nYour version of Excel ...\n\nComment:\n    "
+    found, notes = _threaded(
+        tmp_path,
+        '<threadedComment ref="A1" id="{T1}"><text>thread</text></threadedComment>',
+        "<authors><author>tc={t1}</author><author>Someone</author></authors><commentList>"
+        # The copy of the thread is left out; it is matched by the id of the thread.
+        f'<comment ref="C3" authorId="0"><text><t>{notice}thread</t></text></comment>'
+        # An ordinary note keeps its text, whatever it starts with or sits on.
+        f'<comment ref="A1" authorId="1"><text><t>{notice}my own note</t></text></comment>'
+        "</commentList>",
+    )
+    # An older Excel moves only the note with its cell, so the thread is shown there.
+    assert [thread["cell"] for thread in found] == ["C3"]
+    assert notes == [
+        {
+            "cell": "A1",
+            "text": "[Threaded comment] Your version of Excel ... Comment: my own note",
+        }
+    ]
+
+
+def test_summarized_tables_drop_the_partial_marks_of_cells_they_leave_out() -> None:
+    from excel_catalog_pipeline.context_tables import DataRange, summarize_tables
+
+    cells = [
+        {"cell": f"{column}{row}", "text": str(row), "type": "n", "style": "0", "formula": None}
+        for row in range(1, 62)
+        for column in "AB"
+    ]
+    evidence = {
+        "cells": cells,
+        "richText": [
+            {"cell": "A2", "runs": [{"text": "kept"}]},
+            {"cell": "A60", "runs": [{"text": "summarized away"}]},
+        ],
+    }
+    table = DataRange(top=1, bottom=61, left=1, right=2, header_rows=1, excel_table=True)
+    shortened = summarize_tables(evidence, [table])
+    assert shortened is not None and len(shortened["cells"]) < len(cells)
+    assert shortened["richText"] == [{"cell": "A2", "runs": [{"text": "kept"}]}]
+
+
+def test_theme_part_is_found_through_the_workbook_relationships(tmp_path: Path) -> None:
+    from excel_catalog_pipeline.adapters.cell_styles import StyleTable
+
+    theme = (
+        '<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+        "<a:themeElements><a:clrScheme>"
+        '<a:dk1><a:srgbClr val="000000"/></a:dk1><a:lt1><a:srgbClr val="FFFFFF"/></a:lt1>'
+        '<a:dk2><a:srgbClr val="112233"/></a:dk2>'
+        "</a:clrScheme></a:themeElements></a:theme>"
+    )
+    data = rewrite_package(
+        create_workbook(tmp_path / "theme.xlsx").read_bytes(),
+        {
+            "xl/_rels/workbook.xml.rels": (
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                f'<Relationship Id="rId1" Type="{REL}/worksheet" Target="worksheets/sheet1.xml"/>'
+                f'<Relationship Id="rId2" Type="{REL}/sharedStrings" Target="sharedStrings.xml"/>'
+                f'<Relationship Id="rId3" Type="{REL}/theme" Target="theme/custom.xml"/>'
+                "</Relationships>"
+            ).encode(),
+            "xl/theme/custom.xml": theme.encode(),
+            "xl/styles.xml": (
+                f'<styleSheet xmlns="{MAIN}"><fonts><font/><font><color theme="3"/></font></fonts>'
+                '<cellXfs><xf fontId="0"/><xf fontId="1"/></cellXfs></styleSheet>'
+            ).encode(),
+        },
+    )
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        assert StyleTable.read(archive).marks(1) == (False, "112233")
+
+
+def test_record_keys_avoid_the_keys_records_use_for_themselves(tmp_path: Path) -> None:
+    from excel_catalog_pipeline.adapters.sheet_text import table_records
+
+    rows = (
+        f'<row r="1">{_inline("A1", "_row")}{_inline("B1", "_status")}{_inline("C1", "x")}</row>'
+        f'<row r="2">{_inline("A2", "a")}{_inline("B2", "b")}{_inline("C2", "c")}</row>'
+    )
+    _, text = _table_book(tmp_path, rows)
+    records = table_records(text.lines[0], "Data")
+    assert records[1] == {"_row": 2, "_row [A]": "a", "_status": "b", "x": "c"}
+
+
+def test_text_split_over_runs_cannot_form_a_tag_or_a_mark() -> None:
+    from excel_catalog_pipeline.adapters.sheet_text import TextOptions, marked_text
+
+    plain = (False, None)
+    options = TextOptions(marks=True, line_breaks=True)
+    assert marked_text([("a<b", plain), ("r>b", plain)], options)[0] == "a&lt;br>b"
+    assert marked_text([("<!", plain), ("-- x", plain)], TextOptions())[0] == "&lt;!-- x"
+    assert marked_text([("~", plain), ("~x", plain)], options)[0] == r"\~\~x"
+
+
+def test_a_reply_to_a_reply_stays_in_its_thread(tmp_path: Path) -> None:
+    found, _ = _threaded(
+        tmp_path,
+        '<threadedComment ref="A1" id="{T}"><text>question</text></threadedComment>'
+        '<threadedComment ref="A1" id="{R1}" parentId="{T}"><text>first</text></threadedComment>'
+        '<threadedComment ref="A1" id="{R2}" parentId="{R1}"><text>second</text></threadedComment>',
+        "",
+    )
+    assert len(found) == 1
+    assert [reply["text"] for reply in found[0]["replies"]] == ["first", "second"]
+
+
+def test_records_hold_values_as_data_not_as_markdown(tmp_path: Path) -> None:
+    from excel_catalog_pipeline.adapters.sheet_text import table_markdown, table_records
+
+    rows = (
+        f'<row r="1">{_inline("A1", "x")}{_inline("B1", "y")}{_inline("C1", "z")}</row>'
+        f'<row r="2">{_inline("A2", "a&lt;br&gt;b")}{_inline("B2", "one&#10;two")}'
+        f'{_inline("C2", "&lt;!-- note --&gt;", 1)}</row>'
+        '<row r="3"><c r="A3" t="e"><v>#N/A</v></c><c r="B3"><f>  NA() </f><v>1</v></c></row>'
+    )
+    _, text = _table_book(tmp_path, rows)
+    table = text.lines[0]
+    # Markdown needs the literal <br> and the comment opener escaped; the records do not.
+    assert table_markdown(table).splitlines()[4:] == [
+        "| 2 | a&lt;br>b | one<br>two | ~~&lt;!-- note -->~~ |",
+        "| 3 | `#N/A` | 1 (`=NA()`) |  |",
+    ]
+    records = table_records(table, "Data")
+    assert records[1] == {"_row": 2, "x": "a<br>b", "y": "one\ntwo", "z": "~~<!-- note -->~~"}
+    assert records[2] == {"_row": 3, "x": "#N/A", "y": "1", "_formulas": {"y": "=  NA() "}}

@@ -20,10 +20,9 @@ from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
-from xml.etree import ElementTree as ET
 
 from .adapters.cell_styles import number_text
-from .adapters.sheet_parts import cell_ref, relationship_entries
+from .adapters.sheet_parts import cell_ref, table_parts
 from .context_provider import evidence_payload
 from .context_source import SheetSkipError, extract_sheet
 from .models import ContextConfig
@@ -154,38 +153,21 @@ def _area(top: int, left: int, bottom: int, right: int) -> str:
 
 def read_tables(data: bytes, sheet_part: str) -> list[DataRange]:
     """Excel tables (ListObjects) of one worksheet, with their header and totals rows."""
-    result = []
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
-        for _, kind, target in relationship_entries(archive, sheet_part):
-            if not kind.endswith("/table") or target not in archive.namelist():
-                continue
-            try:
-                root = ET.fromstring(archive.read(target))
-            except ET.ParseError:
-                continue
-            first, _, last = str(root.get("ref", "")).partition(":")
-            start, end = _position(first), _position(last or first)
-            if start is None or end is None:
-                continue
-            try:
-                header = int(root.get("headerRowCount", "1"))
-                totals = int(root.get("totalsRowCount", "0"))
-            except ValueError:
-                continue
-            result.append(
-                DataRange(
-                    top=start[0],
-                    bottom=end[0],
-                    left=start[1],
-                    right=end[1],
-                    header_rows=max(0, header),
-                    totals_rows=max(0, totals),
-                    table=root.get("displayName") or root.get("name"),
-                    names=[str(column.get("name", "")) for column in root.iter(S + "tableColumn")],
-                    excel_table=True,
-                )
+        return [
+            DataRange(
+                top=table["top"],
+                bottom=table["bottom"],
+                left=table["left"],
+                right=table["right"],
+                header_rows=table["headerRows"],
+                totals_rows=table["totalsRows"],
+                table=table["name"],
+                names=table["columns"],
+                excel_table=True,
             )
-    return result
+            for table in table_parts(archive, sheet_part)
+        ]
 
 
 def _similar(columns: set[int], other: set[int]) -> bool:
@@ -532,6 +514,15 @@ def summarize_tables(
         if kept(cell)
     ]
     result = {**evidence, "cells": cells}
+    rich = evidence.get("richText")
+    if isinstance(rich, list):
+        # Partial formats of cells that were summarized away would keep their full text.
+        present = {cell.get("cell") for cell in cells}
+        remaining = [item for item in rich if item.get("cell") in present]
+        if remaining:
+            result["richText"] = remaining
+        else:
+            result.pop("richText", None)
     styles = evidence.get("styles")
     if isinstance(styles, dict):
         used = {str(cell["style"]) for cell in cells}
