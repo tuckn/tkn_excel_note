@@ -535,3 +535,21 @@ def test_wait_longer_than_allowed_ends_the_attempts(setup_provider, monkeypatch,
     with pytest.raises(ContextError, match=r"http_429.*gave up after 2 attempts"):
         generate(setup_provider)
     assert len(calls) == 2 and retry_waits == [20.0]
+
+
+def test_answer_is_kept_when_the_bridge_cannot_remove_its_folder(
+    setup_provider, monkeypatch, retry_waits
+):
+    # Windows refuses to delete a folder another process still uses. The pinned Bridge
+    # keeps the answer then, so nothing is asked for a second time.
+    run, calls = _codex_run([GOOD])
+    monkeypatch.setattr(cli, "run_process", run)
+
+    def in_use(self):
+        raise PermissionError(13, "The process cannot access the file", self.name)
+
+    monkeypatch.setattr(cli.tempfile.TemporaryDirectory, "cleanup", in_use)
+    records = []
+    assert "Good" in generate(setup_provider, on_usage=records.append)
+    assert len(calls) == 1 and retry_waits == []
+    assert [(item["attempt"], item["status"]) for item in records] == [(1, "success")]

@@ -2404,7 +2404,7 @@ requires-dist = [
     { name = "pypdfium2", marker = "sys_platform == 'win32'", specifier = ">=4.30" },
     { name = "pywin32", marker = "sys_platform == 'win32'", specifier = ">=308" },
     { name = "pyyaml", specifier = ">=6.0.2" },
-    { name = "tkn-genai-bridge", url = "https://github.com/tuckn/tkn_genai_bridge/archive/27ac8e48c8038ee86e029f5b845cd41f6da121af.zip" },
+    { name = "tkn-genai-bridge", url = "https://github.com/tuckn/tkn_genai_bridge/archive/c5e58316e3d23af4d86a9beb6ba16856ea060147.zip" },
 ]
 
 [package.metadata.requires-dev]
@@ -2419,7 +2419,7 @@ dev = [
 [[package]]
 name = "tkn-genai-bridge"
 version = "0.11.0"
-source = { url = "https://github.com/tuckn/tkn_genai_bridge/archive/27ac8e48c8038ee86e029f5b845cd41f6da121af.zip" }
+source = { url = "https://github.com/tuckn/tkn_genai_bridge/archive/c5e58316e3d23af4d86a9beb6ba16856ea060147.zip" }
 dependencies = [
     { name = "azure-identity" },
     { name = "httpx" },
@@ -2430,7 +2430,7 @@ dependencies = [
     { name = "pyyaml" },
     { name = "referencing" },
 ]
-sdist = { hash = "sha256:2e9633fb0377d75ca18dc598bb90c6b07fe3a3aa0b58dbe87adb7243ab3b7149" }
+sdist = { hash = "sha256:0dd94fa936af66159112d92c4bef39faa7ac4b56f9deea9cfeb810dd5b09cc85" }
 
 [package.metadata]
 requires-dist = [
