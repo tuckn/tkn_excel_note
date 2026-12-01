@@ -677,6 +677,7 @@ tkn-excel-note pull --source library --dry-run --full-output --json
 - Excel へ書き戻せるのは、[Frontmatter の変更を Excel に反映する](#44-frontmatter-の変更を-excel-に反映する)で示した文書プロパティだけです。
 - デジタル署名付きのブックへの書き込みは拒否します。
 - AI の説明は解釈を含みます。`contextStatus: current` は、説明と Excel の対応を示すもので、内容の正確さを保証しません。
+- Windows で長いパスが有効でない場合（`LongPathsEnabled` が 1 でない、Windows の既定）、`export` が作るファイルのパスは 259 字までです。超える場合は、書き出す前に、作ろうとした最も長いパスと字数を示してエラーにします（`--dry-run` でも確かめます）。`--layout split` のシートごとのファイルや、`--context` の `img/` の画像は、ノートより深い場所に作るため、先に上限に達します。数えるのは、指定したパスの字数です。実際の場所が深いフォルダでも、ドライブ文字やジャンクションなどの短いパスから指定すれば書き出せます。
 
 ## 9. 更新
 

@@ -97,8 +97,9 @@ class DescriptionCache:
     def _folder(self, kind: str) -> Path | None:
         """The folder of one kind of entry, unless a link would lead out of the cache."""
         folder = self.root / kind
-        real = os.path.realpath(folder)
-        if os.path.normcase(real) != os.path.normcase(str(folder)):
+        # Compared in one spelling: Windows answers \\?\C:\... only for a long path.
+        real = paths.plain_path(Path(os.path.realpath(folder)))
+        if os.path.normcase(str(real)) != os.path.normcase(str(paths.plain_path(folder))):
             self.logger.warning(
                 "Saved descriptions are not used: %s is reached through a link.", folder
             )

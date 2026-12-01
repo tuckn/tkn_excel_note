@@ -48,7 +48,7 @@ from .discovery import is_source_path_in_scope
 from .generation import reference_provenance
 from .models import ContextConfig, SourceConfig
 from .note_layout import patch_frontmatter
-from .paths import state_root
+from .paths import is_inside, real_path, state_root
 from .shared_read import read_shared
 
 
@@ -63,7 +63,7 @@ def resolve_workbook(source: SourceConfig, selector: str, config: ContextConfig)
     candidate = candidate.expanduser()
     path = (candidate if candidate.is_absolute() else source.path / candidate).resolve()
     try:
-        relative = path.relative_to(source.path.resolve()).as_posix()
+        relative = real_path(path).relative_to(real_path(source.path)).as_posix()
     except ValueError as exc:
         raise ContextError("Workbook must be inside the selected source root") from exc
     if not is_source_path_in_scope(relative, source) or path.name.startswith("~$"):
@@ -88,7 +88,7 @@ def opens_in_excel(data: bytes, config: ContextConfig) -> bool:
 def find_proxy(source: SourceConfig, workbook: Path, data: bytes) -> tuple[Path, str]:
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         workbook_id = read_custom_properties(archive).get("TknExcelCatalogId", "")
-    relative = workbook.relative_to(source.path.resolve()).as_posix()
+    relative = real_path(workbook).relative_to(real_path(source.path)).as_posix()
     source_id = f"{source.id}:{workbook_id or relative}"
     matches = [note for note in discover_notes(source) if note.source_id == source_id]
     if len(matches) != 1:
@@ -96,7 +96,7 @@ def find_proxy(source: SourceConfig, workbook: Path, data: bytes) -> tuple[Path,
             "Expected exactly one matching proxy note. Run pull first and resolve duplicate notes."
         )
     note = matches[0]
-    if note.path.is_symlink() or not note.path.resolve().is_relative_to(source.note_root.resolve()):
+    if note.path.is_symlink() or not is_inside(note.path, source.note_root):
         raise ContextError("Proxy note must remain inside the configured notes root")
     return note.path, digest(source_id.encode())[:20]
 
@@ -167,8 +167,9 @@ def _assets_intact(note: Path, state: dict[str, Any]) -> bool:
     if not assets:
         return state.get("origin") == "import" or state.get("textOnly") is True
     for relative, checksum in assets.items():
+        # Read through the real path: it may be short where the given one is too long.
         path = (note.parent / relative).resolve()
-        if not path.is_relative_to((note.parent / "img").resolve()) or not path.is_file():
+        if not is_inside(path, note.parent / "img") or not path.is_file():
             return False
         if digest(path.read_bytes()) != checksum:
             return False
@@ -393,7 +394,7 @@ def _saved_output(
     if not isinstance(relative, str) or not isinstance(checksum, str):
         return None
     path = (note.parent / relative).resolve()
-    if not path.is_relative_to((note.parent / "img").resolve()) or not path.is_file():
+    if not is_inside(path, note.parent / "img") or not path.is_file():
         return None
     raw = path.read_bytes()
     if digest(raw) != checksum:
@@ -807,7 +808,7 @@ def build_context(
                 generation = f"{key[:12]}-{uuid.uuid4().hex[:8]}"
                 relative_dir = Path("img") / book_key / f"sheet-{sheet['id']}" / generation
                 destination = note.parent / relative_dir
-                if not destination.resolve().is_relative_to(note.parent.resolve()):
+                if not is_inside(destination, note.parent):
                     raise ContextError("Image output escapes the proxy note directory")
                 if text_only:
                     images = []

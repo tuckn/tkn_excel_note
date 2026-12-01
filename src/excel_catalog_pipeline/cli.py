@@ -24,6 +24,7 @@ from .export import run_export
 from .models import Action, SourceConfig
 from .output import ResultParser, add_output_options, error_targets, visible_result
 from .output import emit as emit_result
+from .paths import real_path
 from .pipeline import run_adopt, run_pull, run_push, run_status
 from .reports import summarize_actions, write_report
 from .state import StateError
@@ -663,7 +664,7 @@ def _status_action_target(action: Action, source: SourceConfig) -> str:
     if action.note_path:
         note_path = Path(action.note_path)
         try:
-            return str(note_path.resolve().relative_to(source.note_root.resolve()))
+            return str(real_path(note_path).relative_to(real_path(source.note_root)))
         except (OSError, ValueError):
             return note_path.name
     return "source scan"

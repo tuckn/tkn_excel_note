@@ -16,7 +16,7 @@ from .adapters.ooxml import WorkbookError, inspect_workbook
 from .copies import separate_copies
 from .discovery import is_source_path_in_scope
 from .models import Action, AppConfig, ProxyNote, SourceConfig, WorkbookInfo
-from .paths import state_path, state_root
+from .paths import is_inside, state_path, state_root
 from .state import load_state, save_state
 
 
@@ -266,9 +266,7 @@ def run_delete_notes(
             ]
             if len(aliases) != 1:
                 raise NoteError(f"Multiple notes share this note or source identity: {note.path}")
-            if note.path.is_symlink() or not note.path.resolve().is_relative_to(
-                source.note_root.resolve()
-            ):
+            if note.path.is_symlink() or not is_inside(note.path, source.note_root):
                 raise NoteError(f"Note is linked outside its managed root: {note.path}")
             if any(other.key == key or other.note.path.samefile(note.path) for other in plan):
                 raise NoteError("Multiple proxy notes share the same synchronization record.")
@@ -324,8 +322,8 @@ def run_delete_notes(
                 )
             if item.note.path.read_bytes() != item.content:
                 raise NoteError(f"Note changed during deletion: {item.note.path}")
-            if item.note.path.is_symlink() or not item.note.path.resolve().is_relative_to(
-                item.source.note_root.resolve()
+            if item.note.path.is_symlink() or not is_inside(
+                item.note.path, item.source.note_root
             ):
                 raise NoteError(f"Note path changed during deletion: {item.note.path}")
             if _source_exists(item, current_workbooks):

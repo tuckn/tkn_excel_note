@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
+import re
 import stat
+import sys
 import tempfile
 from pathlib import Path
 
@@ -50,6 +52,61 @@ def is_link(path: Path) -> bool:
     except OSError:
         return False
     return bool(tag == mount_point)
+
+
+def real_path(path: Path) -> Path:
+    r"""`path.resolve()` in one spelling, whatever the length of the path.
+
+    Windows answers `\\?\C:\...` for a path longer than MAX_PATH and `C:\...` for a
+    shorter one, so a long file would not compare as inside its own, shorter folder.
+    """
+    return plain_path(path.resolve())
+
+
+def is_extended(path: Path) -> bool:
+    r"""Whether a path is spelled `\\?\...`, which Windows takes at any length."""
+    return str(path).startswith("\\\\?\\")
+
+
+def plain_path(path: Path) -> Path:
+    r"""A path without the `\\?\` or `\\?\UNC\` spelling of a drive or share."""
+    text = str(path)
+    if text.startswith("\\\\?\\UNC\\"):
+        return Path("\\\\" + text[8:])
+    if re.match(r"\\\\\?\\[A-Za-z]:\\", text):
+        return Path(text[4:])
+    return path
+
+
+def windows_length(path: Path) -> int:
+    """The length Windows counts for a path: UTF-16 code units, not characters."""
+    return len(str(path).encode("utf-16-le", "surrogatepass")) // 2
+
+
+def is_inside(path: Path, folder: Path) -> bool:
+    """Whether `path` really lies in `folder` (or is it), after following links."""
+    return real_path(path).is_relative_to(real_path(folder))
+
+
+# Windows without long path support: a file path of at most 259 characters, and a
+# folder path of at most 247, so that a file name still fits in it.
+WINDOWS_FILE_PATH = 259
+WINDOWS_FOLDER_PATH = 247
+
+
+def long_paths_refused() -> bool:
+    """Whether this system refuses paths longer than the classic Windows limits."""
+    if sys.platform != "win32":
+        return False
+    import winreg
+
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\FileSystem"
+        ) as key:
+            return bool(winreg.QueryValueEx(key, "LongPathsEnabled")[0] != 1)
+    except OSError:
+        return True
 
 
 def temporary_root() -> Path:

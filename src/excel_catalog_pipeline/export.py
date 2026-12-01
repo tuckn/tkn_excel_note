@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import hashlib
 import io
@@ -10,6 +11,7 @@ import logging
 import os
 import re
 import tempfile
+import unicodedata
 import uuid
 import zipfile
 from dataclasses import dataclass, field, replace
@@ -31,8 +33,17 @@ from .export_layout import MANIFEST, SplitPlan, extraction_body, plan_split, spl
 from .generation import resolve_generation
 from .models import Action, AppConfig, SourceConfig, WorkbookInfo
 from .note_frontmatter import NOTE_TYPE, ExportDumper
+from .paths import (
+    WINDOWS_FILE_PATH,
+    WINDOWS_FOLDER_PATH,
+    is_extended,
+    is_inside,
+    long_paths_refused,
+    real_path,
+    state_root,
+    windows_length,
+)
 from .paths import is_link as _is_link
-from .paths import state_root
 from .shared_read import read_shared
 from .sheet_layout import arrange_sheets, managed
 
@@ -41,6 +52,10 @@ EXTENSIONS = {".xlsx", ".xlsm"}
 MANIFEST_GENERATOR = "tkn-excel-note export"
 GENERATED_FILE = re.compile(r"sheets/[^/\\]+\.md|tables/[^/\\]+\.jsonl|changes\.md")
 
+
+# The note while its descriptions are generated, in a temporary folder. Its name is short:
+# the output's own name, with the suffix an update adds, could pass the Windows path limit.
+STAGED_NOTE = "note.md"
 
 NO_CONTEXT_NOTICE = (
     "No AI descriptions: this note has extracted text only (exported without --context)."
@@ -56,6 +71,7 @@ def _targets(
     if directory is not None and directory.exists() and not directory.is_dir():
         raise ConfigError("--output-dir must be a folder")
     selected = input_path.expanduser().resolve()
+    inside = real_path(selected)
     if selected.is_dir():
         if output is not None:
             raise ConfigError(
@@ -69,7 +85,7 @@ def _targets(
                 and path.suffix.lower() in EXTENSIONS
                 and not path.name.startswith("~$")
                 and not path.is_symlink()
-                and path.resolve().is_relative_to(selected)
+                and real_path(path).is_relative_to(inside)
             ),
             key=lambda path: path.as_posix().casefold(),
         )
@@ -99,7 +115,7 @@ def _targets(
         # Windows folders ignore case, and linked subfolders can share one real folder,
         # so Foo.xlsx and foo.xlsx (or two linked folders) would write one note.
         try:
-            real = target.parent.resolve() / target.name
+            real = real_path(target.parent) / target.name
         except (OSError, RuntimeError):
             real = target  # Reported for this workbook alone when its output is checked.
         key = os.path.normcase(str(real))
@@ -109,8 +125,89 @@ def _targets(
     return pairs
 
 
+def _working_file(folder: Path) -> Path:
+    """A name for a file being written in `folder`.
+
+    It is short and does not repeat the name of the file it becomes: a longer one
+    would pass the Windows path limit before the file itself does.
+    """
+    return folder / f".{uuid.uuid4().hex[:8]}.tmp"
+
+
+def _write_working(folder: Path, data: bytes) -> Path:
+    """Write `data` to a new working file in `folder`; a file already there is never touched."""
+    while True:
+        path = _working_file(folder)
+        try:
+            stream = path.open("xb")
+        except FileExistsError:
+            continue  # Someone's file, or another export's working file: take another name.
+        try:
+            with stream:
+                stream.write(data)
+        except BaseException:
+            path.unlink(missing_ok=True)
+            raise
+        return path
+
+
+def _lock_key(name: str) -> str:
+    """A note name as file systems that ignore case and composition compare it.
+
+    Windows and most Macs take `Report.md` and `report.md`, or an accented letter written
+    as one character or as two, for one file. Where they are two files, the two notes
+    share a lock: that only makes one export wait for the other.
+    """
+    return unicodedata.normalize("NFC", name).casefold()
+
+
+def _lock_file(target: Path) -> Path:
+    """The lock beside a note: as short as a working file, so it fits where the note does.
+
+    Eight letters and digits of a hash (40 bits) keep two notes of one folder apart.
+    A name that is not valid text (possible on Linux) is hashed as its bytes.
+    """
+    digest = hashlib.sha256(_lock_key(target.name).encode("utf-8", "surrogateescape")).digest()
+    name = base64.b32encode(digest[:5]).decode("ascii").lower()
+    return target.with_name(f".{name}.lock")
+
+
+def _check_lengths(
+    target: Path, folder: Path | None, planned: list[str], sheet_ids: list[str] | None
+) -> None:
+    """Refuse an export that would write a path too long for this system.
+
+    `sheet_ids` are given when images are written (`--context`). The paths are checked
+    as they are passed to the system, so a long folder reached through a short link is
+    fine.
+    """
+    # A path spelled \\?\... is taken at any length, whatever the system's setting.
+    if is_extended(target) or not long_paths_refused():
+        return
+    files = [target, _lock_file(target), _working_file(target.parent)]
+    home = target.parent
+    if folder is not None:
+        home = folder
+        files += [folder / MANIFEST, _working_file(folder)]
+        for name in planned:
+            files += [folder / name, _working_file((folder / name).parent)]
+    if sheet_ids:
+        # img/<workbook>/sheet-<id>/<generation>/<image, evidence.json or output.json>
+        sheet = "sheet-" + max(sheet_ids, key=len)
+        files.append(home / "img" / ("0" * 20) / sheet / ("0" * 21) / "evidence.json")
+    # Every folder holds a working file, so a folder too long to create is covered too.
+    longest = max(files, key=windows_length)
+    if windows_length(longest) > WINDOWS_FILE_PATH:
+        raise ContextError(
+            f"Export would write a path of {windows_length(longest)} characters, and Windows "
+            f"takes at most {WINDOWS_FILE_PATH} here: {longest}. Pass the output through "
+            "a shorter path (a drive letter or a link close to the folder), or enable "
+            "long paths in Windows (LongPathsEnabled)."
+        )
+
+
 def _within(path: Path, root: Path | None) -> bool:
-    return root is None or path.resolve().is_relative_to(root)
+    return root is None or real_path(path).is_relative_to(root)
 
 
 def _is_proxy_note(target: Path, data: bytes) -> bool:
@@ -325,19 +422,14 @@ def _guard_folder(
 def _record(folder: Path, files: dict[str, list[str]]) -> None:
     if _is_link(folder / MANIFEST):
         raise ContextError("Export folder must not hold symbolic links or junctions")
-    temporary = folder / f".{MANIFEST}.{uuid.uuid4().hex}.tmp"
+    record = json.dumps(
+        {"schemaVersion": "1.0", "generator": MANIFEST_GENERATOR, "files": files},
+        ensure_ascii=False,
+        indent=2,
+        sort_keys=True,
+    )
+    temporary = _write_working(folder, (record + "\n").encode("utf-8"))
     try:
-        temporary.write_text(
-            json.dumps(
-                {"schemaVersion": "1.0", "generator": MANIFEST_GENERATOR, "files": files},
-                ensure_ascii=False,
-                indent=2,
-                sort_keys=True,
-            )
-            + "\n",
-            encoding="utf-8",
-            newline="\n",
-        )
         target = folder / MANIFEST
         if target.exists():
             temporary.replace(target)
@@ -416,7 +508,7 @@ def _write_folder(
     folder.mkdir(exist_ok=True)
     if _is_link(folder) or not _within(folder, root):
         raise ContextError("Export output escapes --output-dir through a link")
-    home = folder.resolve()
+    home = real_path(folder)
     state.names = _saved_names(folder) if state.known else {}
     contents = {path: text.encode("utf-8") for path, text in files.items()}
     # Record what each file is getting before writing it, beside what it had, so an
@@ -433,7 +525,7 @@ def _write_folder(
             if _is_link(destination.parent):
                 raise ContextError("Export folder must not hold symbolic links or junctions")
             destination.parent.mkdir(exist_ok=True)
-            if not destination.resolve().is_relative_to(home):
+            if not real_path(destination).is_relative_to(home):
                 raise ContextError("Export files escape their folder")
             if destination.exists():
                 if not _as_written(folder, path, state.known):
@@ -441,9 +533,8 @@ def _write_folder(
                 state.replaced[path] = destination.read_bytes()
             else:
                 state.created.append(path)
-            temporary = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.tmp")
+            temporary = _write_working(destination.parent, data)
             try:
-                temporary.write_bytes(data)
                 if path in state.replaced:
                     temporary.replace(destination)
                 else:
@@ -553,7 +644,7 @@ def _generate(
     dry_run: bool,
     cache: DescriptionCache | None = None,
 ) -> dict[str, Any]:
-    staged = working / target.name
+    staged = working / STAGED_NOTE
     if not dry_run:
         staged.write_text(preview, encoding="utf-8", newline="\n")
     result = run_context(
@@ -606,9 +697,8 @@ def _copy_assets(source: Path, destination: Path) -> None:
         if not os.path.lexists(target):
             # Another export may publish the same file now: a complete file is put in
             # place without replacing one, and the one found there is compared below.
-            temporary = destination / f".{path.name}.{uuid.uuid4().hex}.tmp"
+            temporary = _write_working(destination, data)
             try:
-                temporary.write_bytes(data)
                 _create(temporary, target, data)
                 continue
             except FileExistsError:
@@ -645,10 +735,29 @@ def _publish(
     target.parent.mkdir(parents=True, exist_ok=True)
     if not _within(target.parent, root):
         raise ContextError("Export output escapes --output-dir through a link")
-    lock = target.with_name("." + target.name + ".export-lock")
-    stream = lock.open("x", encoding="utf-8")
+    lock = _lock_file(target)
+    try:
+        stream = lock.open("x", encoding="utf-8", errors="surrogateescape")
+    except FileExistsError:
+        try:
+            owner = lock.read_text(encoding="utf-8", errors="surrogateescape").strip()
+        except (OSError, UnicodeError):
+            owner = ""
+        if _lock_key(owner) == _lock_key(target.name):
+            raise ContextError(
+                f"Another export may be writing {target.name}. If none is, remove the lock "
+                f"it left: {lock}"
+            ) from None
+        # Not known as this note's lock, so removing it is not suggested.
+        raise ContextError(
+            f"{target.name} was not written: {lock} is in the way. It may be the lock of an "
+            "export that has just started or of another note, or a file of another tool."
+        ) from None
     try:
         with stream:
+            # The lock's name is short, so it says here which note it belongs to.
+            stream.write(target.name + "\n")
+            stream.flush()
             _unchanged_output(target, previous)
             home = target.parent
             state: _FolderWrite | None = None
@@ -667,12 +776,11 @@ def _publish(
                     for generation in sorted((working / "img").glob("*/*/*")):
                         if generation.is_dir():
                             destination = home / generation.relative_to(working)
-                            if not destination.resolve().is_relative_to(assets.resolve()):
+                            if not is_inside(destination, assets):
                                 raise ContextError("Export assets escape their output directory")
                             _copy_assets(generation, destination)
-                temporary = target.with_name("." + target.name + "." + uuid.uuid4().hex + ".tmp")
+                temporary = _write_working(target.parent, _plain_markdown(text).encode("utf-8"))
                 try:
-                    temporary.write_text(_plain_markdown(text), encoding="utf-8", newline="\n")
                     if read_shared(book) != data:
                         raise ContextError("Workbook changed before export publication")
                     _unchanged_output(target, previous)
@@ -719,6 +827,22 @@ def _finish(
         )
     _publish(
         book, data, target, previous, text, working, root, folder=folder, files=files, force=force
+    )
+
+
+def _length_hint(error: Exception) -> str:
+    """What to try when a path the system refused is long enough to be the reason."""
+    name = getattr(error, "filename", None)
+    if (
+        os.name != "nt"
+        or not isinstance(error, OSError)
+        or not isinstance(name, str)
+        or len(name) <= WINDOWS_FOLDER_PATH
+    ):
+        return ""
+    return (
+        f" The path has {len(name)} characters, which may be too long for Windows: pass "
+        "a shorter path, or enable long paths in Windows (LongPathsEnabled)."
     )
 
 
@@ -775,7 +899,7 @@ def run_export(
         )
     pairs = _targets(input_path, output, output_dir)
     # Fix the real output root once, so later relinking cannot move the boundary.
-    root = output_dir.expanduser().absolute().resolve() if output_dir is not None else None
+    root = real_path(output_dir.expanduser().absolute()) if output_dir is not None else None
     actions: list[Action] = []
     for book, target in pairs:
         action = Action(
@@ -799,9 +923,24 @@ def run_export(
                 raise ContextError("Workbook changed while preparing export")
             rendered = _render_note(info, data, with_context, marks=marks, split=split)
             preview = rendered.text
+            planned: list[str] = []
             if folder is not None and rendered.plan is not None:
                 planned = [*rendered.plan.sheets.values(), *rendered.plan.files, "changes.md"]
                 _guard_folder(folder, force, root, planned)
+            _check_lengths(
+                target,
+                folder,
+                planned,
+                # Images are written only for the sheets that get a description.
+                [
+                    sheet["id"]
+                    for sheet in rendered.sheets
+                    if sheet["name"] in sheet_names
+                    or (not sheet_names and sheet["state"] == "visible")
+                ]
+                if with_context
+                else None,
+            )
             if dry_run:
                 if with_context:
                     virtual = target.parent / (".export-preview-" + uuid.uuid4().hex)
@@ -844,7 +983,7 @@ def run_export(
                         data,
                         target,
                         previous,
-                        (working / target.name).read_text(encoding="utf-8"),
+                        (working / STAGED_NOTE).read_text(encoding="utf-8"),
                         working,
                         root,
                         folder,
@@ -859,8 +998,8 @@ def run_export(
                 action.status = "exported"
             logger.info("[%s] %s -> %s", action.status, book, target)
         except Exception as exc:
-            action.message = str(exc)
-            logger.error("Export failed for %s: %s", book, exc)
+            action.message = str(exc) + _length_hint(exc)
+            logger.error("Export failed for %s: %s", book, action.message)
     errors = sum(action.status == "export-error" for action in actions)
     return {
         "command": "export",

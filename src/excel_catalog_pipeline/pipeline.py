@@ -46,7 +46,7 @@ from .models import (
     SourceConfig,
     WorkbookInfo,
 )
-from .paths import state_path, state_root
+from .paths import real_path, state_path, state_root
 from .state import find_entry, load_state, make_entry, replace_entry, save_state, state_key
 from .sync import (
     compare_metadata,
@@ -62,7 +62,7 @@ def _now() -> str:
 
 def _safe_relative(path: Path, root: Path) -> str:
     try:
-        return path.resolve().relative_to(root.resolve()).as_posix()
+        return real_path(path).relative_to(real_path(root)).as_posix()
     except ValueError:
         return str(path)
 

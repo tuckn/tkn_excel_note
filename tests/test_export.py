@@ -276,7 +276,7 @@ def test_edit_during_generation_is_preserved(environment, monkeypatch):
     monkeypatch.setattr(context, "generate_markdown", edit)
     assert cli.main(["--json", "export", str(book), "--context", "--force"]) == 1
     assert output.read_text() == "User edit during generation."
-    assert not list(book.parent.glob(".*.export-lock"))
+    assert not list(book.parent.glob(".*.lock"))
 
 
 def test_export_retains_long_text_and_formulas(environment):
@@ -345,7 +345,7 @@ def test_publication_failure_releases_lock_and_keeps_previous_output(environment
     monkeypatch.setattr(export_module, "_unchanged_output", fail)
     assert cli.main(["--json", "export", str(book), "--force"]) == 1
     assert output.read_text() == "Previous output."
-    assert not list(book.parent.glob(".*.export-lock"))
+    assert not list(book.parent.glob(".*.lock"))
     assert not list(book.parent.glob(".*.tmp"))
 
 
@@ -387,7 +387,7 @@ def test_output_dir_keeps_existing_output_guards(environment, tmp_path, capsys):
     output.write_text("Reviewed output.", encoding="utf-8")
     assert cli.main(["--json", "export", str(book), "--output-dir", str(target), "--context"]) == 1
     assert output.read_text() == "Reviewed output." and not calls
-    assert not list(target.glob(".*.export-lock"))
+    assert not list(target.glob(".*.lock"))
     arguments = ["--json", "export", str(book), "--output-dir", str(target), "--context", "--force"]
     assert cli.main(arguments) == 0
     images = list(target.glob("img/*/*/*/001.png"))
