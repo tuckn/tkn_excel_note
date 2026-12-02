@@ -6,7 +6,13 @@ import json
 import re
 from dataclasses import dataclass, field
 
-from .adapters.sheet_text import SheetText, TableBlock, table_markdown, table_records
+from .adapters.sheet_text import (
+    SheetText,
+    TableBlock,
+    plain_markdown,
+    table_markdown,
+    table_records,
+)
 from .sheet_layout import BLOCK
 
 EXTRACTION_LEGEND = (
@@ -61,7 +67,7 @@ def is_large(table: TableBlock) -> bool:
 
 
 def table_pointer(table: TableBlock, path: str) -> str:
-    columns = ", ".join(f"{name} ({letter})" for letter, name in table.columns)
+    columns = ", ".join(f"{plain_markdown(name)} ({letter})" for letter, name in table.columns)
     return (
         f"**Table: {table.name} ({table.area})**\n\n"
         f"{len(table.rows)} rows; columns: {columns}. "

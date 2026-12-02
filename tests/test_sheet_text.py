@@ -1171,3 +1171,128 @@ def test_the_character_of_a_mark_beside_the_mark_stays_text() -> None:
     assert marked_text([("~100~", struck)], options)[0] == r"~~\~100\~~~"
     assert marked_text([("~~x~", struck)], options)[0] == r"~~\~\~x\~~~"
     assert marked_text([("a\\~", struck)], options)[0] == "~~a\\~~~"
+
+
+def test_a_hash_before_a_word_cannot_become_a_tag(tmp_path: Path) -> None:
+    from excel_catalog_pipeline.adapters.sheet_text import (
+        TextOptions,
+        marked_text,
+        plain_markdown,
+        read_sheet_blocks,
+        table_markdown,
+        table_records,
+    )
+    from excel_catalog_pipeline.export_layout import table_pointer
+
+    assert plain_markdown("add #KeyHistory 100") == r"add \#KeyHistory 100"
+    assert plain_markdown('"#IfWinActive/Exist"') == r'"\#IfWinActive/Exist"'
+    assert plain_markdown("#タグ #1st #2026-11-20 #1。 color: #FF0000;") == (
+        r"\#タグ \#1st \#2026-11-20 \#1。 color: \#FF0000;"
+    )
+    # No tag: a number alone, no name, a name cut short by punctuation, a letter before.
+    kept = "#1 No.#12 #12.5 C# # a #=x #### #123— #—word A#b あ#い a.html#top"
+    assert plain_markdown(kept) == kept
+    # Where a backslash would be shown or would change what a link points to.
+    kept = (
+        "`#include <x>` ``a ` #b`` [[#Heading]] [[ノート#見出し|#別名]] [x](#target) "
+        'https://example.com/?q=#top www.example.com/#top <font color="#FF0000"> &#x3D; &#x3D'
+    )
+    assert plain_markdown(kept) == kept
+    # The label of a link, and what only looks like code, a link or an HTML tag.
+    assert plain_markdown("[#a](#b) `#c [[#d <e #f>") == r"[\#a](#b) `\#c [[\#d <e \#f>"
+    assert plain_markdown("`a`#b \\`#c`") == "`a`\\#b \\`\\#c`"
+    assert plain_markdown(r'\<i title=" #a"> \[[x #b]]') == r'\<i title=" \#a"> \[[x \#b]]'
+    # A backslash as saved escapes the sign already; after two, the sign is text again.
+    assert plain_markdown(r"\#a \\#b \/#c \&#xD;") == r"\#a \\\#b \/\#c \&\#xD;"
+    assert plain_markdown(plain_markdown("#a <!-- #b")) == r"\#a &lt;!-- \#b"
+    # Long runs are read once: a cell can hold 32,767 characters.
+    for long in (
+        "\\" * 32767,
+        "` " * 16000,
+        "a" * 32767,
+        "#1" * 16000,
+        "<a " * 10000,
+        "#" + "\\#" * 16383,
+        "a." * 16000,
+    ):
+        assert plain_markdown(long) == long
+    assert plain_markdown("#\\~" * 10000).count("\\#") == 0
+
+    options = TextOptions(marks=True, line_breaks=True)
+    plain, struck = (False, None), (True, None)
+    # A tag also starts right after a mark or a line break.
+    assert marked_text([("#old", struck), (" #new", plain)], options)[0] == r"~~\#old~~ \#new"
+    assert marked_text([("a\n#b", plain)], options)[0] == r"a<br>\#b"
+    # A URL is left as saved, and it ends where a mark or a line break follows it.
+    url = "https://example.com/#top"
+    assert marked_text([(url + "\n#b", plain)], options)[0] == url + r"<br>\#b"
+    assert marked_text([(url, struck), ("#b", plain)], options)[0] == f"~~{url}~~" + r"\#b"
+    assert marked_text([(url, plain)], options, highlight=True)[0] == f"=={url}=="
+    # Without marks, `==` in a URL is its own; with marks it is written as text of the URL.
+    padded = "https://example.com/?token=YQ==#top"
+    assert plain_markdown(padded) == marked_text([(padded, plain)], TextOptions())[0] == padded
+    assert marked_text([(padded, plain)], options)[0] == padded.replace("==", "&#61;&#61;")
+    assert marked_text([("#", plain), ("a", plain)], TextOptions())[0] == r"\#a"
+    assert marked_text([("#a", plain)], options, highlight=True)[0] == r"==\#a=="
+    # Code that runs over words, and a name the editor finds behind escaped punctuation.
+    assert marked_text([("`#define", plain), (" X` #y", struck)], options)[0] == (
+        r"`#define ~~X` \#y~~"
+    )
+    assert marked_text([("#12~~old", plain)], options)[0] == r"\#12\~\~old"
+    # A value for a data file is not Markdown.
+    assert marked_text([("#a", plain)], options, record=True)[0] == "#a"
+
+    data = rewrite_package(
+        styled_book(tmp_path / "book.xlsx").read_bytes(),
+        {
+            "xl/sharedStrings.xml": SHARED.replace("Rich", "#Rich").encode(),
+            "xl/drawings/drawing1.xml": DRAWING.replace("Later", "see #Later")
+            .replace("Team photo", "#Team photo")
+            .encode(),
+            "xl/charts/chart1.xml": CHART_XML.replace("Monthly", "#Monthly").encode(),
+            "xl/drawings/vmlDrawing1.vml": VML.replace("<b>box</b>", "#box").encode(),
+            "xl/comments1.xml": COMMENTS.replace("Checked", "#Checked").encode(),
+        },
+    )
+    expected = [
+        r"Shape at C5: First / Second",
+        r"Image at A7: \#Team photo",
+        r"Chart at A7: \#Monthly sales",
+        r"Shape at E10: see \#Later",
+        r"Legacy Text at D7: Legacy \#box",
+        r"Comment at B1: \#Checked date",
+    ]
+    # Proxy notes and exports, with marks and without them.
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        pulled = read_sheet_text(archive, read_sheets(archive), 10000)["Data"]
+        marked = read_sheet_blocks(archive, sheet_list(data), TextOptions(marks=True))["Data"]
+        unmarked = read_sheet_blocks(archive, sheet_list(data), TextOptions())["Data"]
+    assert pulled[2:] == expected
+    assert marked.drawings + marked.discussions == expected
+    assert unmarked.drawings + unmarked.discussions == expected
+    # Formulas and error values are code, where the sign is no tag and a backslash would show.
+    assert pulled[0].endswith("D1: 3 (`=SUM(Table1[[#This Row],[x]])`) | E1: `#N/A`")
+    assert pulled[1].endswith(r"D2: \#Rich label")
+    assert marked.lines[1].endswith(r"D2: =={color:FF0000}\#Rich label{/color}==")
+
+    # A column named in the table alone, and the columns of a table kept in a file.
+    rows = (
+        f'<row r="1">{_inline("A1", "#Key")}</row>'
+        f'<row r="2">{_inline("A2", "#a")}{_inline("B2", "b")}</row>'
+    )
+    table_xml = (
+        f'<table xmlns="{MAIN}" id="1" name="T" displayName="T" ref="A1:B9">'
+        '<tableColumns count="2"><tableColumn id="1" name="#Key"/>'
+        '<tableColumn id="2" name="#Saved"/></tableColumns></table>'
+    )
+    _, text = _table_book(
+        tmp_path, rows, columns="AB", extra={"xl/tables/table1.xml": table_xml.encode()}
+    )
+    table = text.lines[0]
+    assert table_markdown(table).splitlines()[2:] == [
+        r"| Row | \#Key (A) | \#Saved (B) |",
+        "| ---: | --- | --- |",
+        r"| 2 | \#a | b |",
+    ]
+    assert r"columns: \#Key (A), \#Saved (B)." in table_pointer(table, "tables/T.jsonl")
+    assert table_records(table, "Data")[1] == {"_row": 2, "#Key": "#a", "#Saved": "b"}

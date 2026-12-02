@@ -94,6 +94,100 @@ def _safe(text: str) -> str:
     return text.replace("<!--", "&lt;!--")
 
 
+# How Obsidian reads `#word` as a tag (seen with the parser of Obsidian 1.15.1): the name
+# ends at white space, at ASCII punctuation other than `-`, `_` and `/`, and at U+2000 to
+# U+206F and U+2E00 to U+2E7F; a name of ASCII digits alone is no tag. A tag starts after
+# white space, and also right after a mark, a line break or code. The editor passes over
+# escaped punctuation when it looks for the name, as in `#12\~\~old`; a few are enough here.
+_NAME_ENDS = (
+    r"\s!-,.:-@\[-^`{-~" + f"{chr(0x2000)}-{chr(0x206F)}{chr(0x2E00)}-{chr(0x2E7F)}"
+)
+_TAG_NAME = re.compile(
+    rf"[0-9]*(?:\\[!-/:-@\[-`{{-~][0-9]*){{0,32}}[^0-9{_NAME_ENDS}]"
+)
+# Where a `#` is not a tag and a backslash would be shown or would change a target: a
+# wikilink, the destination of a link, a URL, an HTML tag and a character reference.
+# A URL ends before `<`, where a tag can start again. The other `#` are looked at one by one.
+_TAG_FREE_PARTS = (
+    r"(?<!\\)\[\[[^\[\]\n]*\]\]"
+    r"|\]\([^()\s]*\)"
+    r"|(?<![A-Za-z0-9+.-])(?:[A-Za-z][A-Za-z0-9+.-]*://|www\.)(?:%s[^\s<])*"
+    r"""|(?<!\\)</?[A-Za-z][A-Za-z0-9-]*(?:\s+[A-Za-z_:][\w.:-]*(?:\s*=\s*(?:"[^"\n]*"|'[^'\n]*'|[^\s"'=<>`]+))?)*\s*/?>"""
+    r"|(?<!\\)&#[xX][0-9A-Fa-f]+;?"
+    r"|#"
+)
+_TAG_FREE = re.compile(_TAG_FREE_PARTS % "")
+# In text with marks, a URL also ends before a mark. `~~` and `==` are marks alone there:
+# the same characters of the workbook are escaped (see _escape).
+_TAG_FREE_MARKED = re.compile(_TAG_FREE_PARTS % r"(?!~~|==|\{/?color)")
+
+
+def _slashes_before(text: str, position: int) -> int:
+    """Backslashes right before a position; an odd number escapes the character there."""
+    count = 0
+    while count < position and text[position - count - 1] == "\\":
+        count += 1
+    return count
+
+
+def _code_spans(text: str) -> list[tuple[int, int]]:
+    """Start and end of each code span: backticks up to the next run of as many backticks."""
+    runs = [match.span() for match in re.finditer("`+", text)]
+    later: dict[int, list[int]] = {}  # runs by length, last first
+    for index in range(len(runs) - 1, -1, -1):
+        later.setdefault(runs[index][1] - runs[index][0], []).append(index)
+    spans = []
+    index = 0
+    while index < len(runs):
+        start, end = runs[index]
+        same = later[end - start]
+        while same and same[-1] <= index:
+            same.pop()
+        # A backslash makes the first backtick text; such a run is taken to open nothing.
+        if same and not _slashes_before(text, start) % 2:
+            spans.append((start, runs[same[-1]][1]))
+            index = same[-1] + 1
+        else:
+            index += 1
+    return spans
+
+
+def _untagged(text: str, marked: bool = False) -> str:
+    r"""Put a backslash before each `#` that Obsidian would read as a tag (`\#word`).
+
+    The text is the whole of what one cell, shape or comment shows, marks included. A `#`
+    after a letter or a digit starts no tag and stays as saved, and so does every `#`
+    inside code, a link, a URL or an HTML tag.
+    """
+    if "#" not in text:
+        return text
+
+    def outside(part: str) -> str:
+        def shown(match: re.Match[str]) -> str:
+            start = match.start()
+            if match[0] != "#":
+                return match[0]
+            # An escaped sign is settled before its name is read, which keeps this linear.
+            slashes = _slashes_before(part, start)
+            if slashes % 2 or (not slashes and part[start - 1 : start].isalnum()):
+                return "#"
+            return "\\#" if _TAG_NAME.match(part, start + 1) else "#"
+
+        return (_TAG_FREE_MARKED if marked else _TAG_FREE).sub(shown, part)
+
+    pieces = []
+    position = 0
+    for start, end in _code_spans(text):
+        pieces += [outside(text[position:start]), text[start:end]]
+        position = end
+    return "".join([*pieces, outside(text[position:])])
+
+
+def plain_markdown(text: str) -> str:
+    """Text of the workbook as Markdown shows it as saved, outside code."""
+    return _untagged(_safe(text))
+
+
 def _column_number(reference: str) -> int:
     number = 0
     for char in reference:
@@ -147,7 +241,7 @@ def _cell_lines(
                 reference = f"{_column_name(column)}{row_number}"
             text = normalize_space(cell_display(cell, shared, styles, date1904=date1904))
             formula = cell.findtext(S + "f")
-            text = _code(text) if cell.get("t") == "e" and text else _safe(text)
+            text = _code(text) if cell.get("t") == "e" and text else plain_markdown(text)
             if formula:
                 shown = _code("=" + _safe(normalize_space(formula)))
                 text = f"{text} ({shown})" if text else f"({shown})"
@@ -172,7 +266,7 @@ def _said(entry: dict[str, Any]) -> str:
     who = " ".join(
         part for part in (entry["author"], f"({entry['time']})" if entry["time"] else "") if part
     )
-    return _safe(f"{who}: {entry['text']}" if who else entry["text"])
+    return plain_markdown(f"{who}: {entry['text']}" if who else entry["text"])
 
 
 def _drawing_lines(
@@ -205,7 +299,7 @@ def _drawing_lines(
                 text = " / ".join(piece[0] for piece in pieces)
                 if options is not None and options.line_breaks:
                     # No line break is written into the text of a shape.
-                    text = text.replace("<br", "&lt;br")
+                    text = _untagged(text.replace("<br", "&lt;br"), marked=True)
                 if found is not None:
                     for entries, marked in (
                         (found.struck, any(piece[1] for piece in pieces)),
@@ -242,7 +336,7 @@ def _discussion_lines(
         state = " [resolved]" if thread["resolved"] else ""
         replies = ["Reply: " + _said(reply) for reply in thread["replies"]]
         lines.append("\n".join([f"Thread at {thread['cell']}{state}: {_said(thread)}", *replies]))
-    lines.extend(f"Comment at {item['cell']}: {_safe(item['text'])}" for item in notes)
+    lines.extend(f"Comment at {item['cell']}: {plain_markdown(item['text'])}" for item in notes)
     # Nothing this function adds to the text holds what the escapes change.
     marks = TextOptions(marks=True) if options is not None and options.marks else None
     return [_literal(line, options, marks) for line in lines]
@@ -384,7 +478,7 @@ def _literal(text: str, options: TextOptions | None, marks: TextOptions | None) 
     text = _safe(text) if marks is None else _escape(text, marks)
     if options is not None and options.line_breaks:
         text = text.replace("<br", "&lt;br")
-    return text
+    return _untagged(text)
 
 
 def marked_text(
@@ -401,7 +495,8 @@ def marked_text(
     White space collapses to one space, or to <br> where it holds a line break. Marks
     hug the text they cover, so Markdown shows them, and close at each line break.
     With `record`, the text is a value for a data file: a line break is a line feed, and
-    only text that looks like a mark is escaped.
+    only text that looks like a mark is escaped. Otherwise a `#` that would start a tag
+    gets a backslash.
     """
     highlight = highlight and options.marks
     tokens: list[tuple[str, str, Marks]] = []  # kind (text, space, break), text, marks
@@ -504,8 +599,10 @@ def marked_text(
         after_text = False
     close(both=True, line=True)
     used = [marks for kind, _, marks in tokens if kind == "text"]
+    joined = "".join(output)
     return (
-        "".join(output),
+        # Tags are looked for in the whole text: a mark or a line break can start one.
+        joined if record else _untagged(joined, options.marks),
         any(mark[0] for mark in used),
         any(mark[1] is not None for mark in used),
     )
@@ -670,7 +767,7 @@ def _sheet_blocks(
             name = title[3] or normalize_space(saved) or f"Column{index + 1}"
             columns.append((_column_name(column), name))
             # The header keeps its marks in the table; record keys use the plain name.
-            headers.append(title[1] or name)
+            headers.append(title[1] or plain_markdown(name))
         first = table["top"] + table["headerRows"]
         rows = []
         # Rows without any value are left out, so a wide empty range costs nothing.
