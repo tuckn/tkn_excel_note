@@ -277,15 +277,24 @@ class _Rendered:
     sheets: list[dict[str, str]]
     texts: dict[str, SheetText]
     plan: SplitPlan | None  # files of the folder, when the note is split
+    all_colors: bool = False  # every text color is marked, not only red
 
 
 def _render_note(
-    info: WorkbookInfo, data: bytes, with_context: bool, *, marks: bool = True, split: bool = False
+    info: WorkbookInfo,
+    data: bytes,
+    with_context: bool,
+    *,
+    marks: bool = True,
+    all_colors: bool = False,
+    split: bool = False,
 ) -> _Rendered:
     sheets = sheet_list(data)
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         texts = read_sheet_blocks(
-            archive, sheets, TextOptions(marks=marks, line_breaks=True, tables=True)
+            archive,
+            sheets,
+            TextOptions(marks=marks, all_colors=all_colors, line_breaks=True, tables=True),
         )
     plan = plan_split(sheets, texts) if split else None
     worksheet_names = [
@@ -293,7 +302,7 @@ def _render_note(
     ]
     frontmatter: dict[str, Any] = {
         "type": "ExcelExport",
-        "schemaVersion": "2.0",
+        "schemaVersion": "2.1",
         "title": info.core.get("title") or info.path.stem,
         "subject": info.core.get("subject", ""),
         "author": info.core.get("creator", ""),
@@ -332,7 +341,9 @@ def _render_note(
     files = plan.table_links("../") if plan is not None else None
     for sheet in sheets:
         body = (
-            extraction_body(texts[sheet["name"]], marks=marks, files=files)
+            extraction_body(
+                texts[sheet["name"]], marks=marks, files=files, all_colors=all_colors
+            )
             if sheet["name"] in worksheet_names
             else "Extraction unavailable for this sheet type."
         )
@@ -341,7 +352,7 @@ def _render_note(
         frontmatter, Dumper=ExportDumper, allow_unicode=True, sort_keys=False, width=1000
     )
     text = "---\n" + header + "---\n\n" + arrange_sheets("\n".join(lines), sheets)
-    return _Rendered(text, sheets, texts, plan)
+    return _Rendered(text, sheets, texts, plan, all_colors)
 
 
 def _split_folder(target: Path) -> Path:
@@ -824,6 +835,7 @@ def _finish(
             plan=rendered.plan,
             summaries=summaries,
             images=images,
+            all_colors=rendered.all_colors,
         )
     _publish(
         book, data, target, previous, text, working, root, folder=folder, files=files, force=force
@@ -858,6 +870,7 @@ def run_export(
     logger: logging.Logger,
     output_dir: Path | None = None,
     marks: bool = True,
+    all_colors: bool = False,
     layout: str = "single",
     use_cache: bool = True,
     regenerate: bool = False,
@@ -921,7 +934,9 @@ def run_export(
                 raise ContextError("Cannot read workbook: " + " | ".join(info.warnings))
             if read_shared(book) != data:
                 raise ContextError("Workbook changed while preparing export")
-            rendered = _render_note(info, data, with_context, marks=marks, split=split)
+            rendered = _render_note(
+                info, data, with_context, marks=marks, all_colors=all_colors, split=split
+            )
             preview = rendered.text
             planned: list[str] = []
             if folder is not None and rendered.plan is not None:

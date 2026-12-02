@@ -16,6 +16,8 @@ from .adapters.cell_styles import (
     StyleTable,
     dxf_references,
     element_bytes,
+    is_red,
+    is_yellow,
     serial_text,
     used_style_indices,
     uses_1904_dates,
@@ -229,8 +231,23 @@ REVISION_POLICY = (
     "Text with strike in styles or richText is struck through in the workbook: read it as "
     "deleted, not as current content. richText lists cells whose parts differ from the cell "
     "style in strike or font color, as runs in order. threads holds threaded comments with "
-    "author, time (UTC) and replies in order; resolved is true for a thread marked as done."
+    "author, time (UTC) and replies in order; resolved is true for a thread marked as done. "
+    "Red text (fontColor) and a yellow fill usually mark what an editor changed or wants "
+    "noticed; other colors are mostly decoration."
 )
+
+
+def _emphasized(styles: dict[str, dict[str, Any]], rich: list[dict[str, Any]]) -> bool:
+    """Whether a cell style or a part of a cell shows red text or a yellow fill."""
+
+    def rgb(value: object) -> str | None:
+        return value[1:] if isinstance(value, str) and value.startswith("#") else None
+
+    return (
+        any(is_red(rgb(style.get("fontColor"))) for style in styles.values())
+        or any(is_yellow(rgb(style.get("fill"))) for style in styles.values())
+        or any(is_red(rgb(run.get("fontColor"))) for item in rich for run in item["runs"])
+    )
 
 
 def _partial_marks(
@@ -438,7 +455,12 @@ def extract_sheet(
             result["threads"] = threaded
         if rich:
             result["richText"] = rich
-        if threaded or rich or any(style.get("strike") for style in described.values()):
+        if (
+            threaded
+            or rich
+            or any(style.get("strike") for style in described.values())
+            or _emphasized(described, rich)
+        ):
             result["revisionPolicy"] = REVISION_POLICY
         if legacy:
             result["legacyShapes"] = legacy

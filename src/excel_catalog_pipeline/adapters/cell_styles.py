@@ -239,6 +239,37 @@ def _hex(value: str | None) -> str | None:
     return text if re.fullmatch(r"[0-9A-F]{6}", text) else None
 
 
+def _hue(rgb: str | None) -> tuple[float, float, float] | None:
+    """Hue in degrees, saturation and brightness (both 0 to 1) of six hex digits."""
+    if rgb is None or not re.fullmatch(r"[0-9A-Fa-f]{6}", rgb):
+        return None
+    red, green, blue = (int(rgb[index : index + 2], 16) / 255 for index in (0, 2, 4))
+    hue, saturation, value = colorsys.rgb_to_hsv(red, green, blue)
+    return hue * 360, saturation, value
+
+
+# Editors mark what they changed or want noticed in vivid red text and on a vivid
+# yellow fill. Dull reds, pale yellows and every other color are mostly decoration.
+
+
+def is_red(rgb: str | None) -> bool:
+    """Vivid red, such as FF0000 or C00000; not a dull red (9B4043) or an orange (FF6600)."""
+    color = _hue(rgb)
+    if color is None:
+        return False
+    hue, saturation, value = color
+    return min(hue, 360 - hue) <= 12 and saturation >= 0.85 and value >= 0.6
+
+
+def is_yellow(rgb: str | None) -> bool:
+    """Vivid yellow, such as FFFF00; not a pale yellow (FFFF99) or a gold (FFC000)."""
+    color = _hue(rgb)
+    if color is None:
+        return False
+    hue, saturation, value = color
+    return 50 <= hue <= 65 and saturation >= 0.85 and value >= 0.9
+
+
 def _tinted(rgb: str, tint: float) -> str:
     """Lighten (tint above 0) or darken a color by its luminance, as Excel does."""
     red, green, blue = (int(rgb[index : index + 2], 16) / 255 for index in (0, 2, 4))
@@ -328,6 +359,7 @@ class StyleTable:
         self.table_style_dxfs = dxf_references(table_styles) if table_styles is not None else set()
         self.palette = Palette(theme, indexed)
         self._marks: dict[int, tuple[bool, str | None]] = {}
+        self._fills: dict[int, str | None] = {}
         self._kinds: dict[int, str] = {}
         self._descriptions: dict[int, dict[str, Any]] = {}
         self._tokens: dict[int, str] = {}
@@ -375,6 +407,22 @@ class StyleTable:
             font = self._item(self.fonts, xf.get("fontId")) if xf is not None else None
             self._marks[index] = self.font_marks(font)
         return self._marks[index]
+
+    def fill(self, index: int) -> str | None:
+        """RGB of the solid fill of a cell style; None without one.
+
+        Fills that conditional formats and table styles show are not in the cell style.
+        """
+        if index not in self._fills:
+            xf = self._xf(index)
+            fill = self._item(self.fills, xf.get("fillId")) if xf is not None else None
+            pattern = fill.find(S + "patternFill") if fill is not None else None
+            self._fills[index] = (
+                self.palette.rgb(pattern.find(S + "fgColor"))
+                if pattern is not None and pattern.get("patternType") == "solid"
+                else None
+            )
+        return self._fills[index]
 
     def _xf(self, index: int) -> ET.Element | None:
         return self.cell_xfs[index] if 0 <= index < len(self.cell_xfs) else None

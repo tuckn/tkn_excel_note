@@ -317,10 +317,72 @@ def _chart_title(archive: zipfile.ZipFile, part: str) -> str:
     return normalize_space("".join(texts))
 
 
+def _solid_rgb(element: ET.Element | None) -> str | None:
+    """RGB of a solid fill saved as RGB on the element; theme colors are not resolved.
+
+    A partly transparent color is the color over white. A color that is changed in
+    another way (shade, luminance and so on) is not read.
+    """
+    solid = element.find(A + "solidFill") if element is not None else None
+    color = solid.find(A + "srgbClr") if solid is not None else None
+    value = (color.get("val") or "").upper() if color is not None else ""
+    if color is None or not re.fullmatch(r"[0-9A-F]{6}", value):
+        return None
+    opacity = 1.0
+    for change in color:
+        if change.tag != A + "alpha":
+            return None
+        try:
+            opacity = min(1.0, max(0.0, int(change.get("val", "")) / 100000))
+        except ValueError:
+            return None
+    if opacity == 1.0:
+        return value
+    parts = (int(value[index : index + 2], 16) for index in (0, 2, 4))
+    return "".join(f"{round(part * opacity + 255 * (1 - opacity)):02X}" for part in parts)
+
+
+def _shape_paragraphs(
+    element: ET.Element, fill: str | None = None
+) -> list[tuple[ET.Element, str | None]]:
+    """Paragraphs under an element in saved order, each with the fill of its own shape."""
+    found: list[tuple[ET.Element, str | None]] = []
+    for child in element:
+        if child.tag == A + "p":
+            found.append((child, fill))
+        else:
+            own = _solid_rgb(child.find(X + "spPr")) if child.tag == X + "sp" else fill
+            found.extend(_shape_paragraphs(child, own))
+    return found
+
+
+def _paragraph_runs(paragraph: ET.Element) -> list[tuple[str, tuple[bool, str | None]]]:
+    """Text of a paragraph in runs: struck through, and the RGB of a text color.
+
+    Only what a run saves on itself is read; black and inherited colors give None.
+    """
+    runs: list[tuple[str, tuple[bool, str | None]]] = []
+    for child in paragraph:
+        text = "".join(node.text or "" for node in child.iter(A + "t"))
+        properties = child.find(A + "rPr") if child.tag in {A + "r", A + "fld"} else None
+        strike = properties is not None and properties.get("strike") in {
+            "sngStrike",
+            "dblStrike",
+        }
+        color = _solid_rgb(properties)
+        if text:
+            runs.append((text, (strike, None if color == "000000" else color)))
+    return runs
+
+
 def drawing_items(
     archive: zipfile.ZipFile, sheet_part: str, root: ET.Element
 ) -> list[dict[str, Any]]:
-    """Readable text of DrawingML shapes, image alternative text and chart titles."""
+    """Readable text of DrawingML shapes, image alternative text and chart titles.
+
+    A shape also has `parts`: for each paragraph with text, its runs with their marks
+    and the fill of the shape that holds it (shapes of a group have their own fills).
+    """
     targets = dict(
         (rel_id, target) for rel_id, _, target in relationship_entries(archive, sheet_part)
     )
@@ -340,14 +402,20 @@ def drawing_items(
             if anchor.tag not in ANCHORS:
                 continue
             cell = _anchor_cell(anchor)
-            paragraphs = [
-                normalize_space("".join(t.text or "" for t in paragraph.iter(A + "t")))
-                for paragraph in anchor.iter(A + "p")
+            parts = [
+                (runs, fill)
+                for runs, fill in (
+                    (_paragraph_runs(paragraph), fill)
+                    for paragraph, fill in _shape_paragraphs(anchor)
+                )
+                if normalize_space("".join(text for text, _ in runs))
             ]
-            text = " / ".join(paragraph for paragraph in paragraphs if paragraph)
+            text = " / ".join(
+                normalize_space("".join(text for text, _ in runs)) for runs, _ in parts
+            )
             if text:
                 kind = "group" if anchor.find(X + "grpSp") is not None else "shape"
-                result.append({"cell": cell, "kind": kind, "text": text})
+                result.append({"cell": cell, "kind": kind, "text": text, "parts": parts})
             for picture in anchor.iter(X + "pic"):
                 properties = picture.find(f"{X}nvPicPr/{X}cNvPr")
                 description = normalize_space(

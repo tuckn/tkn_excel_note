@@ -16,8 +16,12 @@ EXTRACTION_LEGEND = (
     "column. Drawings and comments follow the cells."
 )
 MARKS_LEGEND = (
-    "`~~text~~` is struck through in the workbook, and `{color:RRGGBB}text{/color}` has that "
-    "text color."
+    "`~~text~~` is struck through in the workbook, `{color:RRGGBB}text{/color}` is red text "
+    "and `==text==` is on a yellow fill of its cell or shape; other colors are not marked."
+)
+ALL_COLORS_LEGEND = (
+    "`~~text~~` is struck through in the workbook, `{color:RRGGBB}text{/color}` has that "
+    "text color and `==text==` is on a yellow fill of its cell or shape."
 )
 UNAVAILABLE = "Extraction unavailable for this sheet type or saved sheet data."
 # A table above either limit goes to its own file when the note is split.
@@ -65,7 +69,13 @@ def table_pointer(table: TableBlock, path: str) -> str:
     )
 
 
-def extraction_body(sheet: SheetText, *, marks: bool, files: dict[str, str] | None = None) -> str:
+def extraction_body(
+    sheet: SheetText,
+    *,
+    marks: bool,
+    files: dict[str, str] | None = None,
+    all_colors: bool = False,
+) -> str:
     """Text under a sheet's `Extracted Text` heading.
 
     `files` maps the name of each table kept in a file of its own to the link to it.
@@ -91,7 +101,9 @@ def extraction_body(sheet: SheetText, *, marks: bool, files: dict[str, str] | No
     flush()
     if not parts:
         return "No text extracted."
-    legend = EXTRACTION_LEGEND + (" " + MARKS_LEGEND if marks else "")
+    legend = EXTRACTION_LEGEND
+    if marks:
+        legend += " " + (ALL_COLORS_LEGEND if all_colors else MARKS_LEGEND)
     return "\n\n".join([legend, *parts])
 
 
@@ -141,11 +153,17 @@ def _block(name: str, blocks: dict[str, str]) -> str:
     ).strip()
 
 
-def _counts(text: SheetText) -> tuple[int, int, int]:
-    return len(text.struck), len(text.colored), len(text.discussions)
+def _counts(text: SheetText) -> tuple[int, int, int, int]:
+    return len(text.struck), len(text.colored), len(text.highlighted), len(text.discussions)
 
 
-def _changes(book: str, index_path: str, sheets: list[dict[str, str]], texts: dict[str, SheetText]) -> str:
+def _changes(
+    book: str,
+    index_path: str,
+    sheets: list[dict[str, str]],
+    texts: dict[str, SheetText],
+    all_colors: bool,
+) -> str:
     lines = [f"# Revision marks: {book}", "", "Index: " + link(book + ".md", index_path), ""]
     found = False
     for sheet in sheets:
@@ -156,7 +174,11 @@ def _changes(book: str, index_path: str, sheets: list[dict[str, str]], texts: di
         lines.extend(["## " + sheet["name"].replace("\n", " "), ""])
         for title, entries in (
             ("Struck through", [f"- {cell}: {value}" for cell, value in text.struck]),
-            ("Colored text", [f"- {cell}: {value}" for cell, value in text.colored]),
+            (
+                "Colored text" if all_colors else "Red text",
+                [f"- {cell}: {value}" for cell, value in text.colored],
+            ),
+            ("Yellow fill", [f"- {cell}: {value}" for cell, value in text.highlighted]),
             (
                 "Threads and comments",
                 ["- " + line.replace("\n", "\n  ") for line in text.discussions],
@@ -165,7 +187,14 @@ def _changes(book: str, index_path: str, sheets: list[dict[str, str]], texts: di
             if entries:
                 lines.extend(["### " + title, "", *entries, ""])
     if not found:
-        lines.extend(["No struck-through text, colored text or comments were found.", ""])
+        lines.extend(
+            [
+                "No struck-through text, "
+                + ("colored" if all_colors else "red")
+                + " text, yellow fills or comments were found.",
+                "",
+            ]
+        )
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -180,6 +209,7 @@ def split_note(
     plan: SplitPlan,
     summaries: dict[str, str],
     images: dict[str, int],
+    all_colors: bool = False,
 ) -> tuple[str, dict[str, str]]:
     """Turn the single note into an index and the files of its folder.
 
@@ -197,7 +227,7 @@ def split_note(
         name = sheet["name"].replace("\n", " ").replace("|", "\\|")
         path = plan.sheets.get(key)
         if path is None:
-            rows.append([str(position), name, "", "", "", "", "", "", ""])
+            rows.append([str(position), name, *[""] * 8])
             continue
         content = texts[sheet["name"]]
         heading = _block("context-" + key, blocks) or _block("sheet-heading-" + key, blocks)
@@ -222,7 +252,7 @@ def split_note(
             + f" ({len(table.rows)} rows)"
             for table in tables
         )
-        struck, colored, discussions = _counts(content)
+        struck, colored, highlighted, discussions = _counts(content)
         rows.append(
             [
                 str(position),
@@ -234,6 +264,7 @@ def split_note(
                 str(images[key]) if key in images else "",
                 str(struck or ""),
                 str(colored or ""),
+                str(highlighted or ""),
                 str(discussions or ""),
                 summaries.get(key, "").replace("\n", " ").replace("|", "\\|"),
             ]
@@ -245,7 +276,8 @@ def split_note(
         "Tables",
         "Images",
         "Struck",
-        "Colored",
+        "Colored" if all_colors else "Red",
+        "Highlighted",
         "Comments",
         "Summary",
     ]
@@ -260,7 +292,7 @@ def split_note(
         "| " + " | ".join("---:" if header[index] == "#" else "---" for index in keep) + " |",
         *("| " + " | ".join(row[index] for index in keep) + " |" for row in rows),
     ]
-    files["changes.md"] = _changes(book, "../" + index_name, sheets, texts)
+    files["changes.md"] = _changes(book, "../" + index_name, sheets, texts, all_colors)
     overview = _block("context-workbook", blocks)
     home = link_path(folder)
     overview = re.sub(r"\]\(img/([^)\s]*)\)", lambda m: f"](<{home}/img/{m[1]}>)", overview)
@@ -270,8 +302,11 @@ def split_note(
         overview,
         _block("sheet-contexts", blocks),
         "\n".join(table),
-        "Characters: length of the sheet's file. Struck and Colored: cells with struck-through "
-        "or colored text. Comments: threads and notes. "
+        "Characters: length of the sheet's file. Struck, "
+        + ("Colored" if all_colors else "Red")
+        + " and Highlighted: cells and shapes with struck-through text, "
+        + ("colored" if all_colors else "red")
+        + " text or a yellow fill; a group of shapes counts once. Comments: threads and notes. "
         + "Lists of them: "
         + link("changes.md", f"{folder}/changes.md"),
     ]

@@ -8,7 +8,14 @@ from dataclasses import dataclass, field
 from typing import Any
 from xml.etree import ElementTree as ET
 
-from .cell_styles import StyleTable, number_text, serial_text, uses_1904_dates
+from .cell_styles import (
+    StyleTable,
+    is_red,
+    is_yellow,
+    number_text,
+    serial_text,
+    uses_1904_dates,
+)
 from .sheet_parts import (
     S,
     discussions,
@@ -24,6 +31,7 @@ OBJECT_LABELS = {"shape": "Shape", "group": "Shape group", "image": "Image", "ch
 # Keys that records of a table use for themselves (see table_records).
 RECORD_KEYS = {"_table", "_sheet", "_range", "_columns", "_row", "_formulas"}
 # Struck through, and the RGB of an unusual text color (see StyleTable.font_marks).
+# Which colors an export marks is decided where the text is written (see TextOptions).
 Marks = tuple[bool, str | None]
 
 
@@ -31,8 +39,11 @@ Marks = tuple[bool, str | None]
 class TextOptions:
     """What an export adds to the cell text that proxy notes show."""
 
-    # ~~struck through~~ and {color:RRGGBB}colored{/color} text, also for part of a cell.
+    # ~~struck through~~ and {color:RRGGBB}red{/color} text, also for part of a cell or
+    # of a shape, and ==text on a yellow fill== of a cell or a shape.
     marks: bool = False
+    # With marks: every text color other than the ordinary ones, not only red.
+    all_colors: bool = False
     # Line breaks inside a cell as <br>, instead of a space.
     line_breaks: bool = False
     # Excel tables as TableBlock, with their cells left out of the cell lines.
@@ -64,8 +75,10 @@ class SheetText:
     lines: list[str | TableBlock] = field(default_factory=list)
     drawings: list[str] = field(default_factory=list)
     discussions: list[str] = field(default_factory=list)  # threads and comments
-    struck: list[tuple[str, str]] = field(default_factory=list)  # cell and its text
+    # Marked text with its place: a cell, or a drawing such as `Shape at B3`.
+    struck: list[tuple[str, str]] = field(default_factory=list)
     colored: list[tuple[str, str]] = field(default_factory=list)
+    highlighted: list[tuple[str, str]] = field(default_factory=list)  # on a yellow fill
     status: str = "complete"
 
 
@@ -162,26 +175,64 @@ def _said(entry: dict[str, Any]) -> str:
     return _safe(f"{who}: {entry['text']}" if who else entry["text"])
 
 
-def _drawing_lines(archive: zipfile.ZipFile, part: str, root: ET.Element) -> list[str]:
+def _drawing_lines(
+    archive: zipfile.ZipFile,
+    part: str,
+    root: ET.Element,
+    options: TextOptions | None = None,
+    found: SheetText | None = None,
+) -> list[str]:
+    """One line per drawing. With marks in `options`, the text of shapes shows them, and
+    `found` gets the shapes that have any."""
     lines = []
+    # Line breaks inside a paragraph of a shape are spaces, as without marks.
+    plain = (
+        TextOptions(marks=True, all_colors=options.all_colors)
+        if options is not None and options.marks
+        else None
+    )
     try:
         for item in sorted(drawing_items(archive, part, root), key=_position):
             label = OBJECT_LABELS.get(item["kind"], "Drawing")
             where = f" at {item['cell']}" if item["cell"] else ""
-            lines.append(f"{label}{where}: {_safe(item['text'])}")
+            text = _literal(item["text"], options, plain)
+            if plain is not None and item.get("parts"):
+                lit = [is_yellow(fill) for _, fill in item["parts"]]
+                pieces = [
+                    marked_text(runs, plain, highlight=yellow)
+                    for (runs, _), yellow in zip(item["parts"], lit, strict=True)
+                ]
+                text = " / ".join(piece[0] for piece in pieces)
+                if options is not None and options.line_breaks:
+                    # No line break is written into the text of a shape.
+                    text = text.replace("<br", "&lt;br")
+                if found is not None:
+                    for entries, marked in (
+                        (found.struck, any(piece[1] for piece in pieces)),
+                        (found.colored, any(piece[2] for piece in pieces)),
+                        (found.highlighted, any(lit)),
+                    ):
+                        if marked:
+                            entries.append((label + where, text))
+            lines.append(f"{label}{where}: {text}")
     except (KeyError, ET.ParseError, ValueError):
         pass
     try:
         for item in legacy_shapes(archive, part, root):
             where = f" at {item['cell']}" if item["cell"] else ""
-            lines.append(f"Legacy {item['kind']}{where}: {_safe(item['text'])}")
+            lines.append(f"Legacy {item['kind']}{where}: {_literal(item['text'], options, plain)}")
     except (KeyError, ET.ParseError, ValueError):
         pass
     return lines
 
 
-def _discussion_lines(archive: zipfile.ZipFile, part: str) -> list[str]:
-    """Threaded comments with their replies on following lines, then cell notes."""
+def _discussion_lines(
+    archive: zipfile.ZipFile, part: str, options: TextOptions | None = None
+) -> list[str]:
+    """Threaded comments with their replies on following lines, then cell notes.
+
+    With marks in `options`, text that would read as a mark is escaped.
+    """
     try:
         found, notes = discussions(archive, part)
     except (KeyError, ET.ParseError, ValueError):
@@ -192,7 +243,9 @@ def _discussion_lines(archive: zipfile.ZipFile, part: str) -> list[str]:
         replies = ["Reply: " + _said(reply) for reply in thread["replies"]]
         lines.append("\n".join([f"Thread at {thread['cell']}{state}: {_said(thread)}", *replies]))
     lines.extend(f"Comment at {item['cell']}: {_safe(item['text'])}" for item in notes)
-    return lines
+    # Nothing this function adds to the text holds what the escapes change.
+    marks = TextOptions(marks=True) if options is not None and options.marks else None
+    return [_literal(line, options, marks) for line in lines]
 
 
 def _object_lines(archive: zipfile.ZipFile, part: str, root: ET.Element) -> list[str]:
@@ -263,6 +316,11 @@ def read_sheet_text(
     return result
 
 
+def _style_index(cell: ET.Element) -> int:
+    style = cell.get("s", "0")
+    return int(style) if style.isdigit() else 0
+
+
 def cell_runs(
     cell: ET.Element, shared: list[ET.Element], styles: StyleTable, *, date1904: bool
 ) -> list[tuple[str, Marks]]:
@@ -271,8 +329,7 @@ def cell_runs(
     A run without properties of its own shows the cell's font; a run with properties
     shows only those, so a red run in a struck-through cell is not struck through.
     """
-    style = cell.get("s", "0")
-    base = styles.marks(int(style) if style.isdigit() else 0)
+    base = styles.marks(_style_index(cell))
     kind = cell.get("t", "n")
     if kind == "s":
         raw = cell.findtext(S + "v", "")
@@ -293,6 +350,20 @@ def cell_runs(
     return runs
 
 
+# The character a mark is made of; the same character beside the mark would join it.
+MARK_EDGES = {"~~": "~", "==": "="}
+
+
+def _slashes(text: str) -> int:
+    """Backslashes at the end of the text; an odd number escapes what follows."""
+    return len(text) - len(text.rstrip("\\"))
+
+
+def _equals(match: re.Match[str]) -> str:
+    # A backslash before a character reference would make it text; an odd run gets one more.
+    return match[1] + ("\\" if len(match[1]) % 2 else "") + "&#61;&#61;"
+
+
 def _escape(text: str, options: TextOptions, record: bool = False) -> str:
     if not record:
         # Only Markdown reads these as a comment or as the line break this module writes.
@@ -302,19 +373,37 @@ def _escape(text: str, options: TextOptions, record: bool = False) -> str:
     if options.marks:
         text = text.replace("~~", r"\~\~")
         text = text.replace("{color:", r"\{color:").replace("{/color}", r"\{/color}")
+        # Markdown gets a character reference, which no reader takes for the mark; a
+        # backslash before `=` next to the closing mark is read differently by some.
+        text = text.replace("==", r"\=\=") if record else re.sub(r"(\\*)==", _equals, text)
+    return text
+
+
+def _literal(text: str, options: TextOptions | None, marks: TextOptions | None) -> str:
+    """Text that is read without its formatting, with the escapes cell text gets."""
+    text = _safe(text) if marks is None else _escape(text, marks)
+    if options is not None and options.line_breaks:
+        text = text.replace("<br", "&lt;br")
     return text
 
 
 def marked_text(
-    runs: list[tuple[str, Marks]], options: TextOptions, *, record: bool = False
+    runs: list[tuple[str, Marks]],
+    options: TextOptions,
+    *,
+    record: bool = False,
+    highlight: bool = False,
 ) -> tuple[str, bool, bool]:
     """Join runs into one line with marks; also whether any text is struck or colored.
 
+    Only red text counts as colored, unless the options ask for every color. With
+    `highlight`, the text is on a yellow fill and the whole of it gets `==`.
     White space collapses to one space, or to <br> where it holds a line break. Marks
     hug the text they cover, so Markdown shows them, and close at each line break.
     With `record`, the text is a value for a data file: a line break is a line feed, and
     only text that looks like a mark is escaped.
     """
+    highlight = highlight and options.marks
     tokens: list[tuple[str, str, Marks]] = []  # kind (text, space, break), text, marks
     for text, marks in runs:
         start = 0
@@ -326,7 +415,10 @@ def marked_text(
             piece = text[start:end]
             start = end
             if not blank:
-                shown = marks if options.marks else (False, None)
+                shown: Marks = (False, None)
+                if options.marks:
+                    kept = options.all_colors or is_red(marks[1])
+                    shown = (marks[0], marks[1] if kept else None)
                 if tokens and tokens[-1][0] == "text" and tokens[-1][2] == shown:
                     # One word across two runs is escaped as one, so no run boundary
                     # can put together text that reads as a tag or a mark.
@@ -344,38 +436,73 @@ def marked_text(
     while tokens and tokens[-1][0] != "text":
         tokens.pop()
     output: list[str] = []
-    strike, color = False, None
+    strike, color, lit = False, None, False
+    after_text = False  # whether the last piece of the output is text of the workbook
 
-    def close(*, both: bool) -> None:
-        nonlocal strike, color
+    def literal(edge: str, before: str = "") -> str:
+        """The character of a mark as text, after text that ends as `before` does."""
+        if edge == "=" and not record:
+            return ("\\" if _slashes(before) % 2 else "") + "&#61;"
+        # After an odd number of backslashes, the character is escaped already.
+        return edge if _slashes(before) % 2 else "\\" + edge
+
+    def mark(delimiter: str) -> None:
+        nonlocal after_text
+        if after_text:
+            last = output[-1]
+            edge = MARK_EDGES.get(delimiter)
+            if edge and last.endswith(edge):
+                output[-1] = last[:-1] + literal(edge, last[:-1])
+            elif not record and _slashes(last) % 2:
+                # A backslash that ends the text would escape the mark, so it is doubled.
+                # A value for a data file keeps the backslashes it has.
+                output[-1] = last + "\\"
+        output.append(delimiter)
+        after_text = False
+
+    def close(*, both: bool, line: bool = False) -> None:
+        nonlocal strike, color, lit
         if color:
-            output.append("{/color}")
+            mark("{/color}")
             color = None
         if both and strike:
-            output.append("~~")
+            mark("~~")
             strike = False
+        if line and lit:
+            mark("==")
+            lit = False
 
     for index, (kind, piece, marks) in enumerate(tokens):
         if kind == "text":
+            if highlight and not lit:
+                # The outermost mark of each line; the others are closed at its start.
+                mark("==")
+                lit = True
             if marks[0] != strike:
                 close(both=True)
                 if marks[0]:
-                    output.append("~~")
+                    mark("~~")
                     strike = True
             if marks[1] != color:
                 close(both=False)
                 if marks[1]:
-                    output.append("{color:" + marks[1] + "}")
+                    mark("{color:" + marks[1] + "}")
                     color = marks[1]
-            output.append(_escape(piece, options, record))
+            written = _escape(piece, options, record)
+            edge = MARK_EDGES.get(output[-1]) if output and not after_text else None
+            if edge and written.startswith(edge):
+                written = literal(edge) + written[1:]
+            output.append(written)
+            after_text = True
             continue
         following = tokens[index + 1][2]
         if kind == "break" or following[0] != strike:
-            close(both=True)
+            close(both=True, line=kind == "break")
         elif following[1] != color:
             close(both=False)
         output.append(("\n" if record else "<br>") if kind == "break" else " ")
-    close(both=True)
+        after_text = False
+    close(both=True, line=True)
     used = [marks for kind, _, marks in tokens if kind == "text"]
     return (
         "".join(output),
@@ -489,10 +616,12 @@ def _sheet_blocks(
             runs = cell_runs(cell, shared, styles, date1904=date1904)
             plain = normalize_space("".join(text for text, _ in runs))
             error = cell.get("t") == "e"
+            lit = options.marks and is_yellow(styles.fill(_style_index(cell)))
             if error:
                 value, strike, color = (_code(plain) if plain else ""), False, False
+                value = f"=={value}==" if lit and value else value
             else:
-                value, strike, color = marked_text(runs, options)
+                value, strike, color = marked_text(runs, options, highlight=lit)
             # Spaces inside a formula can be text; only line breaks are folded for display.
             saved = cell.findtext(S + "f") or ""
             formula = saved.strip()
@@ -506,13 +635,17 @@ def _sheet_blocks(
                 result.struck.append((reference, value))
             if color:
                 result.colored.append((reference, value))
+            if lit and value:
+                result.highlighted.append((reference, value))
             for index, table in enumerate(tables):
                 if (
                     table["top"] <= number <= table["bottom"]
                     and table["left"] <= column <= table["right"]
                 ):
                     # Records take the value as data, without what only Markdown needs.
-                    data = plain if error else marked_text(runs, options, record=True)[0]
+                    data = marked_text(runs, options, record=True, highlight=lit)[0]
+                    if error:
+                        data = f"=={plain}==" if lit and plain else plain
                     inside[index].setdefault(number, {})[column] = (
                         text,
                         value,
@@ -558,8 +691,8 @@ def _sheet_blocks(
         block = TableBlock(table["name"] or "Table", area, columns, headers, rows)
         placed.append((table["top"], 0, block))
     result.lines = [item for _, _, item in sorted(placed, key=lambda entry: entry[:2])]
-    result.drawings = _drawing_lines(archive, path, root)
-    result.discussions = _discussion_lines(archive, path)
+    result.drawings = _drawing_lines(archive, path, root, options, result)
+    result.discussions = _discussion_lines(archive, path, options)
     return result
 
 

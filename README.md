@@ -24,7 +24,7 @@ tkn-excel-note export "C:\path\to\移行手順.xlsx" --context
 ```markdown
 ---
 type: ExcelExport
-schemaVersion: "2.0"
+schemaVersion: "2.1"
 title: 移行手順
 author: Example User
 lastModifiedBy: Example Editor
@@ -61,13 +61,14 @@ contextStatus: current
 #### Extracted Text
 
 - B2: 移行手順 | D2: ~~2026-09-30~~ {color:FF0000}2026-10-07{/color}
+- B4: ==未確定：切り替えの時刻==
 - Shape at C5: データ複製（差分同期を2回実施）
 - Thread at D2 [resolved]: Example Reviewer (2026-09-29T01:15Z): 実施日を確認してください
   Reply: Example User (2026-09-30T00:02Z): 1週間延期しました
 
 ```
 
-`--context` を付けない場合は、AI を使わずに各シート内の「Extracted Text」（セル位置付きの値・数式・図形の文字・コメント、取り消し線と文字の色の印、Excel のテーブル）と「Workbook Map」（シートごとの範囲や図形数の表）だけを書き出します。
+`--context` を付けない場合は、AI を使わずに各シート内の「Extracted Text」（セル位置付きの値・数式・図形の文字・コメント、取り消し線・赤の文字・黄色の塗りの印、Excel のテーブル）と「Workbook Map」（シートごとの範囲や図形数の表）だけを書き出します。
 
 ### 1.2. 2つの使い方
 
@@ -200,7 +201,8 @@ tkn-excel-note export "C:\path\to\book.xlsx"
 - タイトルの下に、AI の説明がなく文字の抽出だけであることを示す1行（`No AI descriptions: …`）。`--context` で書き出した場合は置きません。
 - Workbook Map：シートごとの使用範囲、値のあるセル数、テーブル・図形・画像・グラフの数。
 - Extracted Text：セル位置付きの保存値、数式、読み取れる図形の文字、コメント。数式は再計算しません。
-  - 取り消し線の文字は `~~…~~`、既定以外の色の文字は `{color:RRGGBB}…{/color}` で示します（セルの一部だけの書式も示します）。この印を付けない場合は `--no-marks` を指定します。
+  - 取り消し線の文字は `~~…~~`、赤の文字は `{color:RRGGBB}…{/color}`、黄色の塗りのセル・図形の文字は `==…==` で示します（セルの一部だけの書式と、図形の中の文字も示します）。ほかの色には、印を付けません。
+  - 赤以外の文字の色も示す場合は `--all-colors` を、印を付けない場合は `--no-marks` を指定します。
   - Excel のテーブルは、Excel の行番号と列の記号を付けた Markdown の表にします。
   - スレッド形式のコメントは、書いた人・日時（UTC）・返信・解決済みか（`[resolved]`）を示します。
   - 形式の詳細は「[ノートの形式](docs/reference/note-format.md)」を参照してください。
@@ -362,7 +364,7 @@ book.xlsx.md                 目次：Workbook Map、ブック要約、シート
 book.xlsx.d/
   sheets/01_<シート名>.md    シートごと：AI の説明、Extracted Text
   tables/<テーブル名>.jsonl  大きい表の全行（1行が1つの JSON）
-  changes.md                 取り消し線・色の付いた文字・コメントの一覧
+  changes.md                 取り消し線・赤の文字・黄色の塗り・コメントの一覧
   img/                       出典画像（--context を付けた場合）
   manifest.json              このコマンドが作成したファイルの一覧
 ```

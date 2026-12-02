@@ -347,8 +347,14 @@ def build_parser() -> argparse.ArgumentParser:
     export.add_argument(
         "--no-marks",
         action="store_true",
-        help="Leave out the marks of struck-through and colored text (~~text~~ and "
-        "{color:RRGGBB}text{/color}).",
+        help="Leave out the marks of struck-through text, red text and yellow fills "
+        "(~~text~~, {color:RRGGBB}text{/color} and ==text==).",
+    )
+    export.add_argument(
+        "--all-colors",
+        action="store_true",
+        help="Mark every text color other than the ordinary ones with "
+        "{color:RRGGBB}text{/color}, not only red.",
     )
     export_reuse = export.add_mutually_exclusive_group()
     export_reuse.add_argument(
@@ -754,6 +760,8 @@ def _execute(
                 raise ConfigError("--regenerate, --no-cache and --cache-dir require --context")
             if args.no_cache and args.cache_dir is not None:
                 raise ConfigError("--no-cache cannot be combined with --cache-dir")
+            if args.no_marks and args.all_colors:
+                raise ConfigError("--no-marks cannot be combined with --all-colors")
             if args.report_dir is not None:
                 logger.warning(
                     "--report-dir does not apply to export; export does not save synchronization reports."
@@ -764,6 +772,7 @@ def _execute(
                 output=args.output,
                 output_dir=args.output_dir,
                 marks=not args.no_marks,
+                all_colors=args.all_colors,
                 layout=args.layout,
                 use_cache=not args.no_cache,
                 regenerate=args.regenerate,

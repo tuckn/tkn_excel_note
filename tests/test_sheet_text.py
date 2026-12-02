@@ -493,12 +493,14 @@ def test_marks_cover_whole_cells_parts_of_cells_and_theme_colors(tmp_path: Path)
         r"| 4 | 1 | line1<br>line2 | a\|b |",
         # The run without properties keeps the strike of its cell; the red run drops it.
         "| 5 | 2 | ~~gone~~ | ~~old~~{color:FF0000}new{/color} |",
-        "| 6 | 3 | {color:C04F15}themed{/color} | 2026-11-20 (`=TODAY()`) |",
+        # A theme color that is not red is decoration, so it gets no mark.
+        "| 6 | 3 | themed | 2026-11-20 (`=TODAY()`) |",
     ]
     # Cells of the table leave the cell lines; the cell beside it stays.
     assert "D3: side" in lines and not any("line1" in line or "gone" in line for line in lines)
     assert [cell for cell, _ in text.struck] == ["B5", "C5"]
-    assert [cell for cell, _ in text.colored] == ["A1", "C5", "B6"]
+    assert [cell for cell, _ in text.colored] == ["A1", "C5"]
+    assert not text.highlighted
 
 
 def test_threads_name_author_time_replies_and_resolution(tmp_path: Path) -> None:
@@ -546,7 +548,7 @@ def test_table_records_keep_rows_keys_and_formulas(tmp_path: Path) -> None:
     assert records[3] == {
         "_row": 6,
         "No": "3",
-        "Item": "{color:C04F15}themed{/color}",
+        "Item": "themed",
         "Note": "2026-11-20",
         "_formulas": {"Note": "=TODAY()"},
     }
@@ -564,7 +566,7 @@ def test_marks_hug_text_and_close_at_line_breaks() -> None:
     )
     assert marked_text([("a\nb", struck)], options)[0] == "~~a~~<br>~~b~~"
     assert marked_text([("a", (True, "FF0000")), (" b", (True, "0000FF"))], options)[0] == (
-        "~~{color:FF0000}a{/color} {color:0000FF}b{/color}~~"
+        "~~{color:FF0000}a{/color} b~~"
     )
     assert marked_text([("a <br> b\n", (False, None))], TextOptions())[0] == "a <br> b"
     assert marked_text([("a <br> b", (False, None))], options)[0] == "a &lt;br> b"
@@ -893,3 +895,279 @@ def test_records_hold_values_as_data_not_as_markdown(tmp_path: Path) -> None:
     records = table_records(table, "Data")
     assert records[1] == {"_row": 2, "x": "a<br>b", "y": "one\ntwo", "z": "~~<!-- note -->~~"}
     assert records[2] == {"_row": 3, "x": "#N/A", "y": "1", "_formulas": {"y": "=  NA() "}}
+
+
+def test_only_vivid_red_and_vivid_yellow_count_as_marks() -> None:
+    from excel_catalog_pipeline.adapters.cell_styles import is_red, is_yellow
+
+    assert all(is_red(color) for color in ("FF0000", "FB0101", "C00000", "ff0000"))
+    # Dull reds, a maroon, an orange and a pink are decoration.
+    assert not any(is_red(color) for color in ("9B4043", "4E2021", "800000", "FF6600", "FF00FF"))
+    assert is_yellow("FFFF00") and is_yellow("FFE600")
+    assert not any(is_yellow(color) for color in ("FFFF99", "FFC000", "FFFFFF", "CCFF00"))
+    assert not is_red(None) and not is_yellow("") and not is_red("theme5")
+
+
+def test_other_text_colors_are_marked_only_on_request(tmp_path: Path) -> None:
+    from excel_catalog_pipeline.adapters.sheet_text import TextOptions, marked_text, table_markdown
+
+    _, text = _review_blocks(tmp_path, marks=True, all_colors=True, line_breaks=True, tables=True)
+    table = next(line for line in text.lines if not isinstance(line, str))
+    assert table_markdown(table).splitlines()[-1] == (
+        "| 6 | 3 | {color:C04F15}themed{/color} | 2026-11-20 (`=TODAY()`) |"
+    )
+    assert [cell for cell, _ in text.colored] == ["A1", "C5", "B6"]
+    runs = [("a", (True, "FF0000")), (" b", (True, "0000FF"))]
+    assert marked_text(runs, TextOptions(marks=True, all_colors=True))[0] == (
+        "~~{color:FF0000}a{/color} {color:0000FF}b{/color}~~"
+    )
+    # Without marks, the request alone marks nothing.
+    assert marked_text(runs, TextOptions(all_colors=True)) == ("a b", False, False)
+
+
+def test_a_yellow_fill_highlights_the_text_of_its_cell(tmp_path: Path) -> None:
+    from excel_catalog_pipeline.adapters.sheet_text import (
+        TextOptions,
+        marked_text,
+        read_sheet_blocks,
+    )
+
+    data = styled_book(tmp_path / "book.xlsx").read_bytes()
+
+    def blocks(source: bytes, **options: bool):
+        with zipfile.ZipFile(io.BytesIO(source)) as archive:
+            return read_sheet_blocks(archive, sheet_list(source), TextOptions(**options))["Data"]
+
+    text = blocks(data, marks=True)
+    # The cell has red text on a yellow fill; the empty cell with the same style shows nothing.
+    assert text.lines[1].endswith("| D2: =={color:FF0000}Rich label{/color}==")
+    assert text.highlighted == [("D2", "=={color:FF0000}Rich label{/color}==")]
+    assert [cell for cell, _ in text.colored] == ["D2"] and len(text.lines) == 2
+    assert blocks(data).lines[1].endswith("| D2: Rich label") and not blocks(data).highlighted
+    # A pale yellow and a patterned yellow are not highlights; an error value on yellow is.
+    pale = edited(data, "styles", lambda styles: styles.replace("FFFFFF00", "FFFFFF99"))
+    assert blocks(pale, marks=True).lines[1].endswith("| D2: {color:FF0000}Rich label{/color}")
+    dotted = edited(
+        data, "styles", lambda styles: styles.replace('patternType="solid"', 'patternType="gray0625"')
+    )
+    assert not blocks(dotted, marks=True).highlighted
+    failed = edited(data, "sheet", lambda sheet: sheet.replace('r="E1" t="e"', 'r="E1" s="4" t="e"'))
+    assert blocks(failed, marks=True).lines[0].endswith("| E1: ==`#N/A`==")
+    # The highlight hugs the text of each line, outside the other marks.
+    options = TextOptions(marks=True, line_breaks=True)
+    struck = (True, None)
+    assert marked_text([(" a\nb ", struck)], options, highlight=True)[0] == "==~~a~~==<br>==~~b~~=="
+    assert marked_text([("1", (False, None))], options, record=True, highlight=True)[0] == "==1=="
+    assert marked_text([("x", struck)], TextOptions(), highlight=True) == ("x", False, False)
+    # Text that would read as the mark is escaped, and an equals sign beside the mark.
+    plain = (False, None)
+    assert marked_text([("a == b = c", plain)], options)[0] == "a &#61;&#61; b = c"
+    assert marked_text([("a=", plain), ("=b", plain)], options)[0] == "a&#61;&#61;b"
+    assert marked_text([("x=", plain)], options, highlight=True)[0] == "==x&#61;=="
+    # A value for a data file takes a backslash, as for the other marks.
+    assert marked_text([("a==b", plain)], options, record=True)[0] == r"a\=\=b"
+    assert marked_text([("x=", plain)], options, record=True, highlight=True)[0] == r"==x\==="
+
+
+SHAPES = f"""<x:wsDr xmlns:x="{DRAW}" xmlns:a="{DML}">
+<x:twoCellAnchor><x:from><x:col>1</x:col><x:row>1</x:row></x:from><x:to/>
+<x:sp><x:spPr><a:solidFill><a:srgbClr val="ffff00"/></a:solidFill></x:spPr>
+<x:txBody><a:p><a:r><a:rPr strike="sngStrike"/><a:t>old </a:t></a:r>
+<a:r><a:rPr><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></a:rPr><a:t>new</a:t></a:r>
+<a:r><a:rPr strike="noStrike"><a:solidFill><a:srgbClr val="0070C0"/></a:solidFill></a:rPr><a:t> blue</a:t></a:r></a:p>
+<a:p><a:r><a:t>~~second~~</a:t></a:r></a:p></x:txBody></x:sp><x:clientData/></x:twoCellAnchor>
+<x:twoCellAnchor><x:from><x:col>0</x:col><x:row>5</x:row></x:from><x:to/>
+<x:grpSp><x:sp><x:spPr><a:solidFill><a:schemeClr val="accent4"/></a:solidFill></x:spPr>
+<x:txBody><a:p><a:r><a:t>plain</a:t></a:r></a:p></x:txBody></x:sp>
+<x:sp><x:spPr><a:solidFill><a:srgbClr val="FFFF00"/></a:solidFill></x:spPr>
+<x:txBody><a:p><a:fld><a:rPr/><a:t>marked</a:t></a:fld></a:p></x:txBody></x:sp>
+<x:sp><x:spPr><a:solidFill><a:srgbClr val="FFFF99"/></a:solidFill></x:spPr>
+<x:txBody><a:p><a:r><a:t>pale</a:t></a:r></a:p></x:txBody></x:sp></x:grpSp>
+<x:clientData/></x:twoCellAnchor>
+<x:twoCellAnchor><x:from><x:col>0</x:col><x:row>9</x:row></x:from><x:to/>
+<x:sp><x:txBody><a:p><a:r><a:t>untouched</a:t></a:r></a:p></x:txBody></x:sp><x:clientData/></x:twoCellAnchor>
+</x:wsDr>"""
+
+
+def test_shapes_show_a_yellow_fill_red_text_and_struck_text(tmp_path: Path) -> None:
+    from excel_catalog_pipeline.adapters.sheet_text import TextOptions, read_sheet_blocks
+
+    data = rewrite_package(
+        styled_book(tmp_path / "book.xlsx").read_bytes(), {"xl/drawings/drawing1.xml": SHAPES.encode()}
+    )
+
+    def blocks(**options: bool):
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            return read_sheet_blocks(archive, sheet_list(data), TextOptions(**options))["Data"]
+
+    text = blocks(marks=True)
+    first = r"==~~old~~ {color:FF0000}new{/color} blue== / ==\~\~second\~\~=="
+    # Each shape of a group has its own fill; a theme fill and a pale yellow are not marks.
+    group = "plain / ==marked== / pale"
+    assert text.drawings == [
+        "Shape at B2: " + first,
+        "Shape group at A6: " + group,
+        "Shape at A10: untouched",
+        "Legacy Text at D7: Legacy box",
+    ]
+    assert text.struck == [("Shape at B2", first)]
+    assert text.colored == [("D2", "=={color:FF0000}Rich label{/color}=="), ("Shape at B2", first)]
+    assert [place for place, _ in text.highlighted] == ["D2", "Shape at B2", "Shape group at A6"]
+    assert blocks(marks=True, all_colors=True).drawings[0] == (
+        r"Shape at B2: ==~~old~~ {color:FF0000}new{/color} {color:0070C0}blue{/color}== / "
+        r"==\~\~second\~\~=="
+    )
+    # Without marks, and in proxy notes, the lines are the text alone.
+    plain = [
+        "Shape at B2: old new blue / ~~second~~",
+        "Shape group at A6: plain / marked / pale",
+        "Shape at A10: untouched",
+        "Legacy Text at D7: Legacy box",
+    ]
+    assert blocks().drawings == plain and not blocks().struck
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        pulled = read_sheet_text(archive, read_sheets(archive), 10000)["Data"]
+    assert pulled[2:6] == plain
+
+
+def test_evidence_explains_red_text_and_yellow_fills(tmp_path: Path) -> None:
+    from excel_catalog_pipeline.context_source import REVISION_POLICY
+
+    data = styled_book(tmp_path / "book.xlsx").read_bytes()
+    sheet = sheet_list(data)[0]
+    evidence = extract_sheet(data, sheet, max_cells=100, max_objects=100)
+    assert evidence["styles"]["4"]["fontColor"] == "#FF0000"
+    assert evidence["styles"]["4"]["fill"] == "#FFFF00"
+    assert evidence["revisionPolicy"] == REVISION_POLICY and "yellow fill" in REVISION_POLICY
+    # Decoration alone (a blue text on a pale fill) gets no explanation.
+    calm = edited(
+        data,
+        "styles",
+        lambda styles: styles.replace("FFFF0000", "FF0070C0").replace("FFFFFF00", "FFFFFF99"),
+    )
+    assert "revisionPolicy" not in extract_sheet(calm, sheet, max_cells=100, max_objects=100)
+
+
+def test_a_backslash_that_ends_the_text_does_not_escape_the_mark() -> None:
+    from excel_catalog_pipeline.adapters.sheet_text import TextOptions, marked_text
+
+    options = TextOptions(marks=True, line_breaks=True)
+    plain, struck, red = (False, None), (True, None), (False, "FF0000")
+    assert marked_text([("C:\\", plain)], options, highlight=True)[0] == "==C:\\\\=="
+    # A value for a data file keeps the backslashes it has.
+    assert marked_text([("C:\\", plain)], options, record=True, highlight=True)[0] == "==C:\\=="
+    assert marked_text([("C:\\", struck)], options)[0] == "~~C:\\\\~~"
+    assert marked_text([("a\\", plain), ("b", red)], options)[0] == "a\\\\{color:FF0000}b{/color}"
+    # Two backslashes already read as one, and text without a mark after it stays as saved.
+    assert marked_text([("a\\\\", struck)], options)[0] == "~~a\\\\~~"
+    assert marked_text([("a\\ b\\", plain)], options)[0] == "a\\ b\\"
+    assert marked_text([("a\\", struck), (" b", struck)], options)[0] == "~~a\\ b~~"
+    assert marked_text([("a\\\nb", struck)], options)[0] == "~~a\\\\~~<br>~~b~~"
+
+
+def test_transparent_and_changed_shape_colors_are_not_read_as_saved() -> None:
+    from xml.etree import ElementTree as ET
+
+    from excel_catalog_pipeline.adapters.cell_styles import is_yellow
+    from excel_catalog_pipeline.adapters.sheet_parts import _solid_rgb
+
+    def color(inner: str, value: str = "FFFF00") -> str | None:
+        return _solid_rgb(
+            ET.fromstring(
+                f'<x:spPr xmlns:x="{DRAW}" xmlns:a="{DML}"><a:solidFill>'
+                f'<a:srgbClr val="{value}">{inner}</a:srgbClr></a:solidFill></x:spPr>'
+            )
+        )
+
+    assert color("") == "FFFF00" and color('<a:alpha val="100000"/>') == "FFFF00"
+    # Over white, a transparent yellow is white and a half transparent one is pale.
+    assert color('<a:alpha val="0"/>') == "FFFFFF"
+    assert color('<a:alpha val="50000"/>') == "FFFF80" and not is_yellow("FFFF80")
+    assert color('<a:shade val="50000"/>') is None and color('<a:alpha val="x"/>') is None
+    assert color("", "yellow") is None and _solid_rgb(None) is None
+
+
+def test_text_read_without_marks_cannot_read_as_a_mark(tmp_path: Path) -> None:
+    from excel_catalog_pipeline.adapters.sheet_text import TextOptions, read_sheet_blocks
+
+    data = rewrite_package(
+        styled_book(tmp_path / "book.xlsx").read_bytes(),
+        {
+            "xl/charts/chart1.xml": CHART_XML.replace("Monthly", "~~Monthly~~").encode(),
+            "xl/drawings/vmlDrawing1.vml": VML.replace("<b>box</b>", "==box==").encode(),
+            "xl/comments1.xml": COMMENTS.replace("Checked", "==Checked==&lt;br&gt;").encode(),
+        },
+    )
+
+    def blocks(**options: bool):
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            return read_sheet_blocks(archive, sheet_list(data), TextOptions(**options))["Data"]
+
+    marked = blocks(marks=True)
+    assert r"Chart at A7: \~\~Monthly\~\~ sales" in marked.drawings
+    assert "Legacy Text at D7: Legacy &#61;&#61;box&#61;&#61;" in marked.drawings
+    assert marked.discussions == ["Comment at B1: &#61;&#61;Checked&#61;&#61;<br> date"]
+    # Where a line break in a cell is written as <br>, the same text in a comment is not one.
+    assert blocks(marks=True, line_breaks=True).discussions == [
+        "Comment at B1: &#61;&#61;Checked&#61;&#61;&lt;br> date"
+    ]
+    assert blocks(line_breaks=True).discussions == ["Comment at B1: ==Checked==&lt;br> date"]
+    # Without marks, and in proxy notes, the text is as saved.
+    assert "Chart at A7: ~~Monthly~~ sales" in blocks().drawings
+    assert blocks().discussions == ["Comment at B1: ==Checked==<br> date"]
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        pulled = read_sheet_text(archive, read_sheets(archive), 10000)["Data"]
+    assert pulled[-2:] == [
+        "Legacy Text at D7: Legacy ==box==",
+        "Comment at B1: ==Checked==<br> date",
+    ]
+
+
+def test_an_error_value_on_a_yellow_fill_keeps_its_mark_in_records(tmp_path: Path) -> None:
+    from excel_catalog_pipeline.adapters.sheet_text import table_markdown, table_records
+
+    styles = (
+        f'<styleSheet xmlns="{MAIN}"><fonts><font/></fonts><fills><fill/><fill/>'
+        '<fill><patternFill patternType="solid"><fgColor rgb="FFFFFF00"/></patternFill></fill></fills>'
+        '<cellXfs><xf fontId="0" fillId="0"/><xf fontId="0" fillId="2"/></cellXfs></styleSheet>'
+    )
+    rows = (
+        f'<row r="1">{_inline("A1", "Key")}{_inline("B1", "Value")}{_inline("C1", "Note")}</row>'
+        f'<row r="2">{_inline("A2", "a")}<c r="B2" s="1" t="e"><v>#N/A</v></c>'
+        '<c r="C2" s="1"><v>7</v></c></row>'
+    )
+    _, text = _table_book(tmp_path, rows, extra={"xl/styles.xml": styles.encode()})
+    table = text.lines[0]
+    assert table_markdown(table).splitlines()[-1] == "| 2 | a | ==`#N/A`== | ==7== |"
+    assert table_records(table, "Data")[1] == {
+        "_row": 2,
+        "Key": "a",
+        "Value": "==#N/A==",
+        "Note": "==7==",
+    }
+    assert [cell for cell, _ in text.highlighted] == ["B2", "C2"]
+
+
+def test_the_character_of_a_mark_beside_the_mark_stays_text() -> None:
+    from excel_catalog_pipeline.adapters.sheet_text import TextOptions, marked_text
+
+    options = TextOptions(marks=True, line_breaks=True)
+    plain, struck = (False, None), (True, None)
+
+    def lit(text: str, marks: tuple[bool, str | None] = plain, **more: bool) -> str:
+        return marked_text([(text, marks)], options, highlight=True, **more)[0]
+
+    # Only at the edges of a highlight; an equals sign inside it, as in a URL, is kept.
+    assert lit("=a=b=") == "==&#61;a=b&#61;=="
+    assert lit("https://example.com/?q=test") == "==https://example.com/?q=test=="
+    assert lit("a == b") == "==a &#61;&#61; b=="
+    assert lit("=a=", record=True) == r"==\=a\==="
+    # Other marks between the text and the highlight keep the sign apart from it.
+    assert lit("=a=", struck) == "==~~=a=~~=="
+    # A backslash before the sign would make the character reference text.
+    assert lit("x\\=") == "==x\\\\&#61;=="
+    assert marked_text([("a\\==b", plain)], options)[0] == "a\\\\&#61;&#61;b"
+    # A tilde beside a strike would join it.
+    assert marked_text([("~100~", struck)], options)[0] == r"~~\~100\~~~"
+    assert marked_text([("~~x~", struck)], options)[0] == r"~~\~\~x\~~~"
+    assert marked_text([("a\\~", struck)], options)[0] == "~~a\\~~~"

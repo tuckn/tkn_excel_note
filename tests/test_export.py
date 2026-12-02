@@ -105,7 +105,7 @@ def test_export_frontmatter_quotes_dates_versions_and_path(environment, created,
     header = _header(book.with_name(book.name + ".md"))
     lines = header.splitlines()
     path = str(book.resolve())
-    assert {"type: ExcelExport", "title: Example title", 'schemaVersion: "2.0"'} <= set(lines)
+    assert {"type: ExcelExport", "title: Example title", 'schemaVersion: "2.1"'} <= set(lines)
     # Values keep their original precision and offsets; only the quoting is fixed.
     assert f'sourceCreated: "{created}"' in lines and f'sourceModified: "{modified}"' in lines
     assert re.search(r'^generatedAt: "\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}\+00:00"$', header, re.M)
@@ -115,7 +115,7 @@ def test_export_frontmatter_quotes_dates_versions_and_path(environment, created,
     assert re.search(r'^sourceSnapshotSha256: "[0-9a-f]{64}"$', header, re.M)
     # A YAML 1.1 loader with timestamp resolution must still read plain strings.
     loaded = yaml.safe_load(header)
-    assert loaded["schemaVersion"] == "2.0" and loaded["sourceFullPath"] == path
+    assert loaded["schemaVersion"] == "2.1" and loaded["sourceFullPath"] == path
     assert (loaded["sourceCreated"], loaded["sourceModified"]) == (created, modified)
     assert isinstance(loaded["generatedAt"], str) and loaded["subject"] == ""
 
@@ -144,7 +144,7 @@ def test_context_export_quotes_added_timestamps_and_fingerprint(environment):
         assert re.search(rf'^{key}: "[^"]+\+00:00"$', header, re.M), key
     for key in ("sourceSnapshotSha256", "contextSourceFingerprint"):
         assert re.search(rf'^{key}: "[0-9a-f]{{64}}"$', header, re.M), key
-    assert 'schemaVersion: "2.0"' in header.splitlines()
+    assert 'schemaVersion: "2.1"' in header.splitlines()
     assert re.search(r"^sourceFullPath: '[^']+'$", header, re.M)
     loaded = yaml.safe_load(header)
     assert all(isinstance(loaded[key], str) for key in ("updated", "contextGeneratedAt"))
@@ -603,7 +603,9 @@ def test_export_shows_marks_tables_and_threads(environment):
     assert "- A1: {color:FF0000}Title{/color}\n" in body
     assert "\n\n**Table: Items (A3:C6)**\n\n| Row | No (A) | Item (B) | Note (C) |\n" in body
     assert "| 5 | 2 | ~~gone~~ | ~~old~~{color:FF0000}new{/color} |\n" in body
-    assert "| 6 | 3 | {color:C04F15}themed{/color} | 2026-11-20 (`=TODAY()`) |\n\n" in body
+    # Only red text is marked; the theme color of this cell is decoration.
+    assert "| 6 | 3 | themed | 2026-11-20 (`=TODAY()`) |\n\n" in body
+    assert "is red text and `==text==` is on a yellow fill" in body
     assert (
         "- Thread at B4 [resolved]: Reviewer One (2026-11-20T01:15Z): Check this\n"
         "  Reply: Author Two (2026-11-21T00:02Z): Fixed\n- Comment at C5: Old note\n" in body
@@ -619,6 +621,24 @@ def test_no_marks_leaves_text_as_saved(environment):
     assert "| 5 | 2 | gone | oldnew |" in text and "- A1: Title\n" in text
     assert "- A8: ~~tilde~~ {color:x} | B8: link" in text
     assert "is struck through" not in text and "{color:FF0000}" not in text
+    assert cli.main(["--json", "export", str(book), "--no-marks", "--all-colors", "--force"]) == 3
+
+
+def test_all_colors_marks_every_text_color(environment):
+    _, book, _ = environment
+    _review(book)
+    arguments = ["--json", "export", str(book), "--all-colors", "--layout", "split"]
+    assert cli.main(arguments) == 0
+    index = book.with_name(book.name + ".md").read_text(encoding="utf-8")
+    assert "| # | Sheet | Characters | Tables | Struck | Colored | Highlighted | Comments |" in index
+    assert "Struck, Colored and Highlighted: cells and shapes with struck-through text, colored text" in index
+    folder = book.with_name(book.name + ".d")
+    sheet = (folder / "sheets" / "01_Data.md").read_text(encoding="utf-8")
+    assert "| 6 | 3 | {color:C04F15}themed{/color} | 2026-11-20 (`=TODAY()`) |" in sheet
+    assert "`{color:RRGGBB}text{/color}` has that text color and `==text==`" in sheet
+    changes = (folder / "changes.md").read_text(encoding="utf-8")
+    assert "### Colored text\n\n- A1: {color:FF0000}Title{/color}\n" in changes
+    assert "- B6: {color:C04F15}themed{/color}\n" in changes
 
 
 def test_split_layout_writes_an_index_and_a_folder(environment, capsys):
@@ -642,10 +662,11 @@ def test_split_layout_writes_an_index_and_a_folder(environment, capsys):
     text = index.read_text(encoding="utf-8")
     assert yaml.safe_load(text.split("---\n")[1])["layout"] == "split"
     assert "## Workbook Map" in text and "#### Extracted Text" not in text
-    assert "| # | Sheet | Characters | Tables | Struck | Colored | Comments |" in text
+    assert "| # | Sheet | Characters | Tables | Struck | Red | Highlighted | Comments |" in text
+    assert "Struck, Red and Highlighted: cells and shapes with struck-through text, red text" in text
     row = next(line for line in text.splitlines() if line.startswith("| 1 |"))
     assert "[Data](book.xlsx.d/sheets/01_Data.md)" in row
-    assert "[Items](book.xlsx.d/tables/Items.jsonl) (40 rows) | 2 | 3 | 3 |" in row
+    assert "[Items](book.xlsx.d/tables/Items.jsonl) (40 rows) | 2 | 2 |  | 3 |" in row
     sheet = (folder / "sheets" / "01_Data.md").read_text(encoding="utf-8")
     assert sheet.startswith("# book.xlsx / Data\n\nIndex: [book.xlsx.md](../../book.xlsx.md)\n")
     assert "- A1: {color:FF0000}Title{/color}" in sheet and "| 5 | 2 |" not in sheet
@@ -662,6 +683,8 @@ def test_split_layout_writes_an_index_and_a_folder(environment, capsys):
     assert records[-1] == {"_row": 43, "No": "40", "Item": "filler"}
     changes = (folder / "changes.md").read_text(encoding="utf-8")
     assert "### Struck through\n\n- B5: ~~gone~~\n" in changes
+    assert "### Red text\n\n- A1: {color:FF0000}Title{/color}\n" in changes
+    assert "themed" not in changes and "Yellow fill" not in changes
     assert "- Thread at B4 [resolved]: Reviewer One" in changes
 
 
@@ -810,7 +833,9 @@ def test_split_context_keeps_images_in_the_folder(environment, tmp_path):
     assert not (target / "img").exists() and list(folder.glob("img/*/sheet-1/*/001.png"))
     index = (target / "book.xlsx.md").read_text(encoding="utf-8")
     assert "Workbook meaning." in index and "Sheet meaning." not in index
-    assert "| # | Sheet | Characters | Tables | Images | Struck | Colored | Comments |" in index
+    assert (
+        "| # | Sheet | Characters | Tables | Images | Struck | Red | Highlighted | Comments |" in index
+    )
     assert "| 1 | [Data](book.xlsx.d/sheets/01_Data.md) |" in index
     sheet = (folder / "sheets" / "01_Data.md").read_text(encoding="utf-8")
     assert "Sheet meaning." in sheet and "- A1: Catalog entry | B1: 42" in sheet
@@ -883,3 +908,34 @@ def test_split_links_escape_question_marks():
     from excel_catalog_pipeline.export_layout import link
 
     assert link("report?v1.md", "../../report?v1.md") == "[report?v1.md](../../report%3Fv1.md)"
+
+
+def test_split_layout_lists_yellow_fills_of_cells_and_shapes(environment):
+    from tests.test_context import rewrite_package
+    from tests.test_sheet_text import SHAPES, styled_book
+
+    _, book, _ = environment
+    styled_book(book)
+    # Two shapes of the group are yellow; the group is one drawing in the lists.
+    shapes = SHAPES.replace("FFFF99", "FFFF00")
+    book.write_bytes(
+        rewrite_package(book.read_bytes(), {"xl/drawings/drawing1.xml": shapes.encode()})
+    )
+    assert cli.main(["--json", "export", str(book), "--layout", "split"]) == 0
+    index = book.with_name(book.name + ".md").read_text(encoding="utf-8")
+    assert "| # | Sheet | Characters | Tables | Struck | Red | Highlighted | Comments |" in index
+    row = next(line for line in index.splitlines() if line.startswith("| 1 |"))
+    assert row.endswith("|  | 1 | 2 | 3 | 1 |")
+    assert "a group of shapes counts once" in index
+    folder = book.with_name(book.name + ".d")
+    changes = (folder / "changes.md").read_text(encoding="utf-8")
+    assert (
+        "### Yellow fill\n\n- D2: =={color:FF0000}Rich label{/color}==\n"
+        "- Shape at B2: ==~~old~~ {color:FF0000}new{/color} blue== / "
+        "==\\~\\~second\\~\\~==\n"
+        "- Shape group at A6: plain / ==marked== / ==pale==\n" in changes
+    )
+    assert "### Struck through\n\n- Shape at B2: " in changes
+    sheet = (folder / "sheets" / "01_Data.md").read_text(encoding="utf-8")
+    assert "| D2: =={color:FF0000}Rich label{/color}==\n" in sheet
+    assert "- Shape group at A6: plain / ==marked== / ==pale==\n" in sheet
