@@ -10,6 +10,8 @@ import pytest
 from PIL import Image
 
 from excel_catalog_pipeline.cover_render import MAX_PIXELS, render_cover
+from excel_catalog_pipeline.models import ContextConfig
+from excel_catalog_pipeline.overview_render import MAX_EDGE, render_overviews
 
 pytestmark = pytest.mark.skipif(
     os.name != "nt" or os.environ.get("TKN_EXCEL_NOTE_NATIVE_TESTS") != "1",
@@ -153,3 +155,27 @@ def test_native_password_protected_sheet_still_renders_a_cover(tmp_path):
         assert picture.width == 2400
         assert_edges(picture)
     assert workbook_path.read_bytes() == data
+
+
+def test_native_overviews_fit_each_sheet_and_leave_the_source_unchanged(tmp_path):
+    def build(ws):
+        ws.Range("A1:C4").Value = "Example"
+        ws.Range("A1:C4").Interior.Color = 65535
+        ws.PageSetup.PrintArea = "X50:X52"
+        ws.Shapes.AddShape(1, 10, 10, 35, 20)
+        second = ws.Parent.Worksheets.Add()
+        second.Name = "Diagram"
+        second.Shapes.AddShape(1, 60, 60, 100, 50)
+
+    book = tmp_path / "synthetic.xlsx"
+    data = synthetic_workbook(book, build)
+    rendered = render_overviews(data, ".xlsx", [("Overview", "A1:C4"), ("Diagram", "")],
+                              tmp_path, ContextConfig())
+    images = rendered.images
+    assert not rendered.warnings
+    assert list(images) == ["Overview", "Diagram"]
+    for path in images.values():
+        with Image.open(path) as image:
+            assert 1 < max(image.size) <= MAX_EDGE + 1
+            assert any(low != high for low, high in image.convert("RGB").getextrema())
+    assert book.read_bytes() == data

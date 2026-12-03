@@ -73,7 +73,7 @@ def load_context_profile(config: ContextConfig, *, stage: str = "sheet") -> Cont
         )
     if not NAME.fullmatch(name) or name in {".", ".."}:
         raise ContextError(f"Unknown context profile: {name}; use a profile directory name")
-    if stage not in {"sheet", "workbook"}:
+    if stage not in {"sheet", "workbook", "overview"}:
         raise ContextError(f"Unknown generation stage: {stage}")
     root: Any = None
     for directory in config.profile_dirs:
@@ -85,7 +85,7 @@ def load_context_profile(config: ContextConfig, *, stage: str = "sheet") -> Cont
         root = files("excel_catalog_pipeline").joinpath("context_profiles", name)
     if not root.is_dir():
         raise ContextError(f"Unknown context profile: {name}; check generation.prompt_profile_dirs")
-    prefix = "" if stage == "sheet" else "workbook-"
+    prefix = "" if stage == "sheet" else f"{stage}-"
     names = (prefix + "prompt.md", prefix + "output.schema.json", prefix + "template.md")
     try:
         contents = [root.joinpath(filename).read_text(encoding="utf-8-sig") for filename in names]
@@ -115,6 +115,11 @@ def load_context_profile(config: ContextConfig, *, stage: str = "sheet") -> Cont
         if stage == "sheet"
         else {"heading", "analyzed", "omitted", "stale", "unverified"}
     )
+    if stage == "overview":
+        required_labels = {
+            "heading", "sheet", "role", "missing", "hidden", "no_documents",
+            "modified_by", "modified", "location",
+        }
     if not isinstance(labels, dict) or not required_labels <= labels.keys():
         raise ContextError(f"Missing context template labels: {name} ({stage})")
     if any(not isinstance(v, str) or not v.strip() or "\n" in v for v in labels.values()):
@@ -123,6 +128,8 @@ def load_context_profile(config: ContextConfig, *, stage: str = "sheet") -> Cont
     expected = {"summary", "uncertainties"}
     if stage == "sheet":
         expected |= {"conclusion", "key_points", "sections"}
+    if stage == "overview":
+        expected |= {"purpose", "sheets", "related_documents", "version_clues"}
     if (
         schema.get("type") != "object"
         or schema.get("additionalProperties") is not False
@@ -219,12 +226,16 @@ def _sections(items: list[dict[str, Any]]) -> str:
     return "\n\n".join(result)
 
 
-def render_context(profile: ContextProfile, data: dict[str, Any]) -> str:
+def validate_output(profile: ContextProfile, data: dict[str, Any]) -> None:
     try:
         Draft202012Validator(profile.schema).validate(data)
     except ValidationError as exc:
         location = ".".join(str(part) for part in exc.absolute_path) or "<root>"
         raise ContextError(f"Invalid {profile.stage} context field: {location}") from exc
+
+
+def render_context(profile: ContextProfile, data: dict[str, Any]) -> str:
+    validate_output(profile, data)
     values = {}
     for field, value in data.items():
         if value is None:
@@ -235,6 +246,10 @@ def render_context(profile: ContextProfile, data: dict[str, Any]) -> str:
             values[field] = "\n".join("- " + _prose(item).replace("\n", "\n  ") for item in value)
         else:
             values[field] = _prose(value)
+    return fill_template(profile, values)
+
+
+def fill_template(profile: ContextProfile, values: dict[str, str]) -> str:
     template = CONDITIONAL.sub(
         lambda match: match.group(2) if values[match.group(1)] else "", profile.template
     )

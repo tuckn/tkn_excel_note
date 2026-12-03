@@ -34,7 +34,7 @@ ENTRY = "entry.json"
 SCHEMA = 1
 GENERATOR = "tkn-excel-note export"
 KEEP_DAYS = 30
-SHEETS, OVERVIEWS = "sheets", "overviews"
+SHEETS, OVERVIEWS, BOOK_BRIEFS = "sheets", "overviews", "book-briefs"
 # <key>, with -s<sheet id> for a sheet.
 ENTRY_NAME = re.compile(r"[0-9a-f]{64}(?:-s[0-9]+)?")
 # The files a generation saves: its AI output, its evidence and its numbered images.
@@ -312,6 +312,54 @@ class DescriptionCache:
             replace,
         )
 
+    @_tolerant(None)
+    def book_brief(self, key: str, *, preview: bool = False) -> dict[str, Any] | None:
+        """An overview answer, or the actual image selection and cropped ranges."""
+        folder = self._folder(BOOK_BRIEFS) if self.read else None
+        if folder is None or self._unused(folder / key, KEEP_DAYS):
+            return None
+        found = self._files(folder / key, key)
+        if found is None:
+            return None
+        try:
+            record = json.loads(found[1]["output.json"])
+        except (ValueError, KeyError):
+            return None
+        if not isinstance(record, dict):
+            return None
+        if "output" in record:
+            if not isinstance(record["output"], dict) or not all(
+                isinstance(record.get(field), str)
+                for field in ("generatedAt", "provider", "snapshotSha256")
+            ):
+                return None
+            if not isinstance(record.get("model"), str | None):
+                return None
+        else:
+            names = record.get("imageSheets")
+            if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+                return None
+            partial = record.get("partialImageRanges", {})
+            if not isinstance(partial, dict) or not all(
+                name in names and isinstance(address, str) and address
+                for name, address in partial.items()
+            ):
+                return None
+        if not preview:
+            self._used(folder / key)
+        return record
+
+    @_tolerant(False)
+    def save_book_brief(self, key: str, record: dict[str, Any]) -> bool:
+        return self._save(
+            BOOK_BRIEFS,
+            key,
+            {"output.json": json.dumps(record, ensure_ascii=False).encode()},
+            {"key": key},
+            lambda: self.book_brief(key) is not None,
+            replace=True,
+        )
+
     def _used(self, folder: Path) -> None:
         # The entry's modification time is when it was last used; prune() goes by it.
         with contextlib.suppress(OSError):
@@ -418,13 +466,13 @@ class DescriptionCache:
                 shutil.rmtree(temporary, ignore_errors=True)
 
     @_tolerant(0)
-    def prune(self, days: int = KEEP_DAYS) -> int:
+    def prune(self, days: int = KEEP_DAYS, *, briefs_only: bool = False) -> int:
         """Remove descriptions not used for `days` days; returns how many were removed.
 
         Only folders with this tool's record are removed, never anything a link leads to.
         """
         removed = 0
-        for kind in (SHEETS, OVERVIEWS):
+        for kind in ((BOOK_BRIEFS,) if briefs_only else (SHEETS, OVERVIEWS, BOOK_BRIEFS)):
             parent = self._folder(kind)
             if parent is None or not parent.is_dir():
                 continue

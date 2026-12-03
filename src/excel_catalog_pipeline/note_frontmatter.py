@@ -151,7 +151,7 @@ NoteDumper.add_representer(str, _string)
 class ExportDumper(NoteDumper):
     """Proxy-note quoting for export Frontmatter: titles quoted only when needed."""
 
-    quoted = ("schemaVersion", "generatedAt", "sourceSnapshotSha256", *TIMESTAMPS, *HASHES)
+    quoted = ("schemaVersion", "generatedAt", "overviewGeneratedAt", "sourceSnapshotSha256", *TIMESTAMPS, *HASHES)
 
 
 def now_iso() -> str:

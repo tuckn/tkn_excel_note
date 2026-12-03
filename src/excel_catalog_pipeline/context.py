@@ -1001,6 +1001,16 @@ def build_context(
             results.append({"status": "error", "message": str(exc)})
         logger.error("Context generation stopped: %s", exc)
     error = any(result["status"] == "error" for result in results)
+    return {
+        "command": "pull --context",
+        "status": "error" if error else "success",
+        "dryRun": dry_run,
+        "results": results,
+        "usage": generation_usage(records),
+    }
+
+
+def generation_usage(records: list[dict[str, Any]]) -> dict[str, Any]:
     totals: dict[str, Any] = {"calls": len(records)}
     for field in ("inputTokens", "outputTokens", "cachedInputTokens", "reasoningTokens"):
         values = [
@@ -1011,13 +1021,7 @@ def build_context(
     totals["durationSeconds"] = round(
         sum(record.get("durationSeconds", 0) for record in records), 3
     )
-    return {
-        "command": "pull --context",
-        "status": "error" if error else "success",
-        "dryRun": dry_run,
-        "results": results,
-        "usage": totals,
-    }
+    return totals
 
 
 def _collect_context(

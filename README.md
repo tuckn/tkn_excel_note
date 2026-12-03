@@ -10,6 +10,15 @@ Obsidian などのノート、全文検索、RAG（検索結果を生成 AI の�
 
 ## 1. これは何か
 
+| 目的 | コマンド | AI を呼ぶ回数（1冊・初回） | 時間の目安 | 向いている場面 |
+| --- | --- | --- | --- | --- |
+| 文字の抽出 | `export` | 0回 | 文字の読み取りと書き込みにかかる時間 | セル番地や用語を検索する |
+| 概要の把握 | `export --mode overview` | 1回 | 1冊30〜80秒（2〜13シートの3冊での実測） | 数十冊の目的を見比べ、詳しく読むものを選ぶ |
+| 文脈の完全な把握 | `export --mode full` または `export --context` | 対象シートごとに1回＋ブック要約1回 | 13シートの例で約430秒。設計書の利用例では1冊800〜2,500秒 | 図や表の意味をシートごとに確かめ、レビューする |
+
+呼び出し回数は失敗時のやり直しを除きます。保存した説明をすべて再利用できれば、どのモードでも0回です。
+時間は、AI の接続先とモデル、シートの数、図のあるシートの数で変わります。
+
 ### 1.1. 得られる結果の例
 
 次は、手順書をシート上の図形で描いたブックを、AI の説明付きで書き出した例です。
@@ -24,7 +33,7 @@ tkn-excel-note export "C:\path\to\移行手順.xlsx" --context
 ```markdown
 ---
 type: ExcelExport
-schemaVersion: "2.1"
+schemaVersion: "2.2"
 title: 移行手順
 author: Example User
 lastModifiedBy: Example Editor
@@ -68,7 +77,7 @@ contextStatus: current
 
 ```
 
-`--context` を付けない場合は、AI を使わずに各シート内の「Extracted Text」（セル位置付きの値・数式・図形の文字・コメント、取り消し線・赤の文字・黄色の塗りの印、Excel のテーブル）と「Workbook Map」（シートごとの範囲や図形数の表）だけを書き出します。
+文字の抽出モード（`export` の既定）では、AI を使わずに各シート内の「Extracted Text」（セル位置付きの値・数式・図形の文字・コメント、取り消し線・赤の文字・黄色の塗りの印、Excel のテーブル）と「Workbook Map」（シートごとの範囲や図形数の表）だけを書き出します。
 
 ### 1.2. 2つの使い方
 
@@ -80,7 +89,7 @@ contextStatus: current
 | 同期 | `pull` / `push` | 決まったフォルダのブックを、ノートとして継続的に管理する | ノート用フォルダの代理ノート（`type: Excel`） |
 
 書き出しは、実行のたびに新しい Markdown を作ります。
-前回の結果を再利用しないため、`--context` を付けると毎回 AI を呼び出します。
+概要とシートの説明は、内容と生成条件が同じなら保存済みの答えを再利用します。
 
 同期では、Excel の更新をノートへ取り込み（`pull`）、ノートの Frontmatter の編集を Excel の文書プロパティへ反映します（`push`）。
 変更のないシートの AI 説明は再利用します。
@@ -162,7 +171,7 @@ tkn-excel-note --version
 コマンド名に続けてバージョン番号が表示されれば、インストールは完了です。
 コマンドとオプションの一覧は `tkn-excel-note --help`、各コマンドの詳細は `tkn-excel-note export --help` のように確認できます。
 
-### 2.3. AI 接続を準備する（`--context` を使う場合）
+### 2.3. AI 接続を準備する（概要またはシートの説明を付ける場合）
 
 AI を使わない場合、この手順は不要です。
 
@@ -375,6 +384,23 @@ book.xlsx.d/
 
 書き出した Markdown（`type: ExcelExport`）は、`push` で Excel へ反映する対象になりません。
 Frontmatter の編集を Excel に反映したい場合は、次の同期を使います。
+
+### 3.8. 概要を読んで、詳しく見るブックを選ぶ
+
+1冊なら、次のコマンドでタイトルの下に「概要」を付けます。目的、各シートの役割、本文に名前がある資料、版の手がかりを読めます。セル番地付きの抽出結果はその下に続きます。
+
+```shell
+tkn-excel-note export "C:\path\to\example.xlsx" --mode overview
+tkn-excel-note export "C:\path\to\books" --mode overview --output-dir "C:\path\to\notes"
+```
+
+フォルダを渡すと、各ノートへのリンク、目的、更新者、処理結果をまとめた `excel-overview.md` を出力先の直下に作ります。`--layout split` では、各ブックの概要を目次のノートに置きます。`--dry-run` で書き込み前に予定を確認できます。
+
+AI には、ファイル名、タイトル・件名・キーワード・コメント、非表示シートも含めたシート名・件数・抽出した文字、指定した補足文を送ります。長いテーブルは先頭5行と末尾3行を送ります。図形・画像・グラフがある表示中のワークシートだけに縮小図を添えます。対象がなければ Excel は起動しません。1ページに収まらないシートは左上の範囲を写し、画像化できなかったシートは文字で説明します。文書プロパティの作成者・最終更新者は AI に送らず、最終更新者と更新日時はツールがノートに記入します。
+
+同じノートを更新するときは `--force` を付けます。保存した概要があれば再利用します。`--regenerate` は概要を作り直し、`--no-cache` は保存と再利用を止めます。`--cache-dir` で保存場所を変えられます。同じブックに詳しい説明を付けたノート（`--mode full`）がある場合は、概要で上書きせず、一覧に `kept` と表示します。出力先にあるのが別のブックの詳しいノートの場合は、置き換えずにそのブックをエラーにします。
+
+一覧 `excel-overview.md` は、書き出し直すたびに表だけを新しくします。表の前後に書いたメモ（読むブックの印など）は残ります。
 
 ## 4. フォルダを継続的に同期する
 
@@ -594,7 +620,7 @@ tkn-excel-note pull --source library --cover sheet --cover-range "A1:Q50"
 
 | 目的 | コマンド | 詳細 |
 | --- | --- | --- |
-| ブックまたはフォルダを Markdown に書き出す | `export <ファイルまたはフォルダ> [--context]` | [1つのブックを Markdown にする](#3-1つのブックを-markdown-にする) |
+| ブックまたはフォルダを Markdown に書き出す | `export <ファイルまたはフォルダ> [--mode text/overview/full]`（`--context` は full） | [1つのブックを Markdown にする](#3-1つのブックを-markdown-にする) |
 | 設定ファイルを作成・確認する | `config init` / `config list` | [設定リファレンス](docs/reference/configuration.md) |
 | Excel の更新を代理ノートへ取り込む | `pull (--source <id> または --all-sources) [--context]` | [最初の取り込み](#42-最初の取り込み) |
 | Frontmatter の編集を Excel へ反映する | `push --source <id> [--note <ノート>]` | [Frontmatter の変更を Excel に反映する](#44-frontmatter-の変更を-excel-に反映する) |
@@ -663,8 +689,9 @@ tkn-excel-note pull --source library --dry-run --full-output --json
 | `~/.tkn/excel_note/state/backups/` | `push` などで書き換える前のブック、削除前のノート | 過去の状態に戻せなくなります。 |
 | `~/.tkn/excel_note/state/context/` | 説明の再利用・保護の記録と AI の使用量 | 説明を再利用できなくなります。手直しの有無を確認できないため、既存の説明の置き換えが止まる場合があります。 |
 | `~/.tkn/excel_note/state/runs/` | 実行レポート | 過去の実行を調べられなくなります。 |
-| `~/.tkn/excel_note/state/export/usage/` | `export --context` の AI 使用量 | 使用量の記録を失います。書き出し結果には影響しません。 |
-| `~/.cache/excel_note/export/`（`--cache-dir` で変更可） | `export --context` で作った説明（シートの画像、抽出した文字、AI の出力） | 次の `export --context` で、説明を作り直します。書き出し済みの Markdown には影響しません。 |
+| 出力先の `excel-overview.md` | 概要モードでフォルダを書き出したときの一覧 | 同じフォルダを書き出すと作り直します。 |
+| `~/.tkn/excel_note/state/export/usage/` | 概要とシート説明の AI 使用量 | 使用量の記録を失います。書き出し結果には影響しません。 |
+| `~/.cache/excel_note/export/`（`--cache-dir` で変更可） | 概要の AI の答えと、full の説明（シートの画像、抽出した文字、AI の出力） | 次の概要・シート説明の書き出しで作り直します。書き出し済みの Markdown には影響しません。 |
 
 別の PC へ移す場合は、ブック、代理ノートと画像、`~/.tkn/excel_note/` を一緒に移します。
 ノートとレポート、`export --context` で保存した説明には、元ファイルのパスや抽出した本文が含まれます。

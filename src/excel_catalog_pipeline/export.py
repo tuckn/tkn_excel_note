@@ -11,6 +11,7 @@ import logging
 import os
 import re
 import tempfile
+import time
 import unicodedata
 import uuid
 import zipfile
@@ -21,24 +22,29 @@ from typing import Any
 import yaml
 
 from .adapters.markdown import NoteError, _render_map, parse_note
-from .adapters.ooxml import inspect_workbook
+from .adapters.ooxml import inspect_workbook, read_core_properties, read_sheets
 from .adapters.sheet_text import SheetText, TextOptions, read_sheet_blocks
 from .ai_pull import usage_totals
 from .config import ConfigError
 from .context import run_context
+from .context_profiles import load_context_profile
 from .context_provider import utc_now
 from .context_source import ContextError, sheet_list
 from .description_cache import KEEP_DAYS, DescriptionCache, default_root
-from .export_layout import MANIFEST, SplitPlan, extraction_body, plan_split, split_note
+from .export_layout import MANIFEST, SplitPlan, extraction_body, link, plan_split, split_note
 from .generation import resolve_generation
-from .models import Action, AppConfig, SourceConfig, WorkbookInfo
+from .models import Action, AppConfig, ProxyNote, SourceConfig, WorkbookInfo
 from .note_frontmatter import NOTE_TYPE, ExportDumper
+from .note_layout import FRONTMATTER, patch_frontmatter
+from .overview import generate_overview, literal, overview_stats, table_cell
+from .overview_input import normalized
 from .paths import (
     WINDOWS_FILE_PATH,
     WINDOWS_FOLDER_PATH,
     is_extended,
     is_inside,
     long_paths_refused,
+    plain_path,
     real_path,
     state_root,
     windows_length,
@@ -59,6 +65,15 @@ STAGED_NOTE = "note.md"
 
 NO_CONTEXT_NOTICE = (
     "No AI descriptions: this note has extracted text only (exported without --context)."
+)
+
+# Around the table of a folder's index; the text outside them belongs to its reader.
+INDEX_BEGIN = "<!-- excel-catalog:begin workbook-index -->"
+INDEX_END = "<!-- excel-catalog:end workbook-index -->"
+
+OVERVIEW_NOTICE = (
+    "Overview only: this note has an AI overview of the workbook and extracted text, "
+    "without AI descriptions of each sheet (exported with --mode overview)."
 )
 
 
@@ -210,18 +225,22 @@ def _within(path: Path, root: Path | None) -> bool:
     return root is None or real_path(path).is_relative_to(root)
 
 
-def _is_proxy_note(target: Path, data: bytes) -> bool:
+def _existing_export_target(target: Path, data: bytes) -> ProxyNote:
     try:
         # Decode like read_note, so synchronization and export agree on the type.
         text = data.decode("utf-8-sig")
         if re.match(r"\A---[ \t]*\r?\n---[ \t]*(?:\r?\n|\Z)", text):
-            return False  # Empty Frontmatter is valid and names no proxy note.
-        frontmatter = parse_note(target, text).frontmatter
+            return ProxyNote(target, {}, "")  # Empty Frontmatter is valid.
+        return parse_note(target, text)
     except (NoteError, UnicodeDecodeError) as exc:
         # A hand-edited proxy note may no longer parse; do not guess that it is safe.
         raise ContextError(
             "Cannot read the existing Markdown's Frontmatter; it was not replaced"
         ) from exc
+
+
+def _is_proxy_note(target: Path, data: bytes) -> bool:
+    frontmatter = _existing_export_target(target, data).frontmatter
     return str(frontmatter.get("type", "")).casefold() == NOTE_TYPE.casefold() or (
         frontmatter.get("fileKind") == "excelWorkbook"
     )
@@ -278,6 +297,7 @@ class _Rendered:
     texts: dict[str, SheetText]
     plan: SplitPlan | None  # files of the folder, when the note is split
     all_colors: bool = False  # every text color is marked, not only red
+    source_text: str = ""  # unabridged, normalized workbook text for overview citations
 
 
 def _render_note(
@@ -288,13 +308,17 @@ def _render_note(
     marks: bool = True,
     all_colors: bool = False,
     split: bool = False,
+    overview: bool = False,
 ) -> _Rendered:
     sheets = sheet_list(data)
+    source_values: list[str] | None = [] if overview else None
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         texts = read_sheet_blocks(
             archive,
             sheets,
-            TextOptions(marks=marks, all_colors=all_colors, line_breaks=True, tables=True),
+            TextOptions(marks=marks, all_colors=all_colors, line_breaks=True, tables=True,
+                        overview_connectors=overview),
+            source_values=source_values,
         )
     plan = plan_split(sheets, texts) if split else None
     worksheet_names = [
@@ -302,7 +326,7 @@ def _render_note(
     ]
     frontmatter: dict[str, Any] = {
         "type": "ExcelExport",
-        "schemaVersion": "2.1",
+        "schemaVersion": "2.2",
         "title": info.core.get("title") or info.path.stem,
         "subject": info.core.get("subject", ""),
         "author": info.core.get("creator", ""),
@@ -329,7 +353,7 @@ def _render_note(
     lines = [
         "# " + _text(frontmatter["title"]).replace("\n", " "),
         "",
-        *([] if with_context else [NO_CONTEXT_NOTICE, ""]),
+        *([] if with_context else [OVERVIEW_NOTICE if overview else NO_CONTEXT_NOTICE, ""]),
         "<!-- excel-catalog:begin workbook-map -->",
         "## Workbook Map",
         "",
@@ -352,7 +376,8 @@ def _render_note(
         frontmatter, Dumper=ExportDumper, allow_unicode=True, sort_keys=False, width=1000
     )
     text = "---\n" + header + "---\n\n" + arrange_sheets("\n".join(lines), sheets)
-    return _Rendered(text, sheets, texts, plan, all_colors)
+    corpus = "\n".join(normalized(value) for value in source_values if value) if source_values else ""
+    return _Rendered(text, sheets, texts, plan, all_colors, corpus)
 
 
 def _split_folder(target: Path) -> Path:
@@ -858,6 +883,137 @@ def _length_hint(error: Exception) -> str:
     )
 
 
+def _kept_purpose(body: str) -> str:
+    # In every full layout the first level-two section after the map is the workbook summary.
+    body = body.replace("\r\n", "\n")
+    after_map = re.split(r"(?m)^## Workbook Map[ \t]*\r?$", body, maxsplit=1)[-1]
+    heading = re.search(r"(?m)^## (?!Workbook Map).+\r?\n", after_map)
+    if not heading:
+        return ""
+    paragraph = after_map[heading.end() :].strip().split("\n\n", 1)[0]
+    if paragraph.startswith(("#", "|", "<!--")):
+        return ""
+    return re.split(r"(?<=[。！？])|(?<=[.!?])\s", " ".join(paragraph.split()), maxsplit=1)[0][:120]
+
+
+def _fenced(lines: list[str]) -> set[int]:
+    """Indexes of the lines that fenced code blocks hold, their fences included.
+
+    A block ends at a fence of the same character that is at least as long as the one
+    that opened it; one that is never closed runs to the end.
+    """
+    inside: set[int] = set()
+    opened: tuple[str, int] | None = None
+    for index, line in enumerate(lines):
+        fence = re.match(r" {0,3}(`{3,}|~{3,})(.*)", line.rstrip("\r\n"))
+        if opened is None:
+            # Text after an opening fence of backticks holds no backtick.
+            if fence and not (fence.group(1)[0] == "`" and "`" in fence.group(2)):
+                opened = (fence.group(1)[0], len(fence.group(1)))
+                inside.add(index)
+            continue
+        inside.add(index)
+        if (
+            fence
+            and fence.group(1)[0] == opened[0]
+            and len(fence.group(1)) >= opened[1]
+            and not fence.group(2).strip()
+        ):
+            opened = None
+    return inside
+
+
+def _index_text(previous: bytes | None, target: Path, rows: list[list[str]]) -> bytes:
+    """The index with its table renewed; whatever else an earlier index holds is kept.
+
+    Its reader may have added notes or Frontmatter entries to choose workbooks by.
+    """
+    table = [
+        INDEX_BEGIN,
+        "| Workbook | Sheets | Purpose | Last modified by | Modified | Status |",
+        "| --- | ---: | --- | --- | --- | --- |",
+        *("| " + " | ".join(table_cell(cell) for cell in row) + " |" for row in rows),
+        INDEX_END,
+    ]
+    fields = {"generatedAt": utc_now(), "workbooks": len(rows)}
+    if previous is None:
+        front = {"type": "ExcelExportIndex", "schemaVersion": "1.0", **fields}
+        header = yaml.dump(front, Dumper=ExportDumper, allow_unicode=True, sort_keys=False)
+        lines = ["---", header.rstrip(), "---", "", "# Excel workbooks overview", "", *table]
+        return ("\n".join(lines) + "\n").encode()
+    marked = previous.startswith(b"\xef\xbb\xbf")
+    text = previous.decode("utf-8-sig")
+    earlier = parse_note(target, text).frontmatter
+    if earlier.get("type") != "ExcelExportIndex":
+        raise ContextError("Existing file is not an ExcelExportIndex; it was not replaced")
+    opening = FRONTMATTER.match(text)
+    body = opening.end() if opening else 0
+    # Each marker is one whole line of the body, and no code block holds them: text
+    # that only mentions a marker is the reader's own.
+    lines = text[body:].splitlines(keepends=True)
+    code = _fenced(lines)
+    places = [
+        [
+            index
+            for index, line in enumerate(lines)
+            if line.strip("\r\n") == marker and index not in code
+        ]
+        for marker in (INDEX_BEGIN, INDEX_END)
+    ]
+    if (
+        any(len(found) != 1 for found in places)
+        or text.count(INDEX_BEGIN) != 1
+        or text.count(INDEX_END) != 1
+        or places[1][0] < places[0][0]
+    ):
+        raise ContextError(
+            "Existing index has no table between its excel-catalog markers; it was not replaced"
+        )
+    newline = "\r\n" if "\r\n" in text else "\n"
+    ending = lines[places[1][0]][len(INDEX_END) :]
+    lines[places[0][0] : places[1][0] + 1] = [newline.join(table) + ending]
+    text = text[:body] + "".join(lines)
+    try:
+        text = patch_frontmatter(text, fields)
+        renewed = parse_note(target, text).frontmatter
+    except (ValueError, NoteError) as exc:
+        raise ContextError(f"Cannot update the existing index's Frontmatter: {exc}") from exc
+    if {**earlier, **fields} != renewed:
+        raise ContextError(
+            "Updating the existing index would change its other Frontmatter entries; "
+            "it was not replaced"
+        )
+    return (b"\xef\xbb\xbf" if marked else b"") + text.encode("utf-8")
+
+
+def _write_index(target: Path, rows: list[list[str]], root: Path, dry_run: bool) -> str:
+    _check_lengths(target, None, [], None)
+    previous = _guard_output(target, True, root)
+    data = _index_text(previous, target, rows)
+    if dry_run:
+        return "would-write"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if not _within(target.parent, root):
+        raise ContextError("Index output folder changed during export")
+    lock = _lock_file(target)
+    stream = lock.open("x", encoding="utf-8")
+    try:
+        with stream:
+            stream.write(target.name + "\n")
+        temporary = _write_working(target.parent, data)
+        try:
+            _unchanged_output(target, previous)
+            if previous is None:
+                _create(temporary, target, data)
+            else:
+                temporary.replace(target)
+        finally:
+            temporary.unlink(missing_ok=True)
+    finally:
+        lock.unlink(missing_ok=True)
+    return "written"
+
+
 def run_export(
     config: AppConfig,
     input_path: Path,
@@ -875,6 +1031,7 @@ def run_export(
     use_cache: bool = True,
     regenerate: bool = False,
     cache_dir: Path | None = None,
+    mode: str | None = None,
     generator: str | None = None,
     prompt_profile: str | None = None,
     reference_texts: tuple[str, ...] = (),
@@ -883,22 +1040,28 @@ def run_export(
 ) -> dict[str, Any]:
     if layout not in {"single", "split"}:
         raise ConfigError(f"Unknown export layout: {layout!r}")
+    mode = mode or ("full" if with_context else "text")
+    if mode not in {"text", "overview", "full"} or (with_context and mode != "full"):
+        raise ConfigError("Invalid export mode or incompatible --context")
+    if sheet_names and mode != "full":
+        raise ConfigError("--sheet requires --mode full or --context")
+    with_context = mode == "full"
     split = layout == "split"
     cache: DescriptionCache | None = None
-    if with_context and use_cache:
-        location = cache_dir.expanduser().absolute() if cache_dir is not None else default_root()
+    if mode != "text" and use_cache:
         try:
+            location = cache_dir.expanduser().absolute() if cache_dir is not None else default_root()
             cache = DescriptionCache(location, logger, read=not regenerate)
         except OSError as exc:
             # The export itself does not depend on descriptions saved earlier.
             logger.warning("Saved descriptions are not available: %s", exc)
         if cache is not None and not dry_run:
-            removed = cache.prune()
+            removed = cache.prune(briefs_only=True) if mode == "overview" else cache.prune()
             if removed:
                 logger.info(
                     "Removed %d saved description(s) not used for %d days.", removed, KEEP_DAYS
                 )
-    if with_context:
+    if mode != "text":
         config = replace(
             config,
             context=resolve_generation(
@@ -910,9 +1073,19 @@ def run_export(
                 no_reference=no_reference,
             ),
         )
+    # Resolved once: a folder relinked later cannot send the notes and their index apart.
+    input_path = input_path.expanduser().resolve()
     pairs = _targets(input_path, output, output_dir)
     # Fix the real output root once, so later relinking cannot move the boundary.
     root = real_path(output_dir.expanduser().absolute()) if output_dir is not None else None
+    writing = load_context_profile(config.context, stage="overview") if mode == "overview" else None
+    index = None
+    if writing and input_path.is_dir():
+        index_dir = output_dir.expanduser().absolute() if output_dir else input_path
+        index = index_dir / "excel-overview.md"
+    # The same boundary as the notes: relinking --output-dir later does not move it.
+    index_root = (root or real_path(index.parent)) if index else None
+    rows: list[list[str]] = []
     actions: list[Action] = []
     for book, target in pairs:
         action = Action(
@@ -922,9 +1095,28 @@ def run_export(
         folder = _split_folder(target) if split else None
         if folder is not None:
             action.details["folderPath"] = str(folder)
+        started = time.monotonic()
+        stats = overview_stats()
+        if writing:
+            action.details["overview"] = stats
+        sheet_count = purpose = modified_by = modified = ""
         try:
             # A split note keeps its images in its folder, not beside the note.
             previous = _guard_output(target, force, root, assets=with_context and not split)
+            if writing and previous:
+                existing = _existing_export_target(target, previous)
+                fm = existing.frontmatter
+                if fm.get("type") == "ExcelExport" and fm.get("generationMethod") == "context":
+                    recorded = plain_path(Path(str(fm.get("sourceFullPath", ""))))
+                    if os.path.normcase(str(recorded)) != os.path.normcase(str(plain_path(book))):
+                        raise ContextError(
+                            "Export output holds the sheet descriptions of another workbook "
+                            "(its sourceFullPath differs); --mode overview does not replace "
+                            "it. Export this workbook with --mode full, or move that note."
+                        )
+                    purpose = str(fm.get("overviewPurpose") or _kept_purpose(existing.body))
+                    action.status = stats["status"] = "kept"
+                    continue
             data = read_shared(book)
             source = SourceConfig(
                 "export", book.parent, ("*.xlsx", "*.xlsm"), target.parent, single_workbook=book
@@ -934,8 +1126,19 @@ def run_export(
                 raise ContextError("Cannot read workbook: " + " | ".join(info.warnings))
             if read_shared(book) != data:
                 raise ContextError("Workbook changed while preparing export")
+            sheet_count = str(len(info.sheets))
+            modified_by, modified = (
+                info.core.get("lastModifiedBy", ""),
+                info.core.get("modified", ""),
+            )
             rendered = _render_note(
-                info, data, with_context, marks=marks, all_colors=all_colors, split=split
+                info,
+                data,
+                with_context,
+                marks=marks,
+                all_colors=all_colors,
+                split=split,
+                overview=writing is not None,
             )
             preview = rendered.text
             planned: list[str] = []
@@ -956,6 +1159,26 @@ def run_export(
                 if with_context
                 else None,
             )
+            if writing:
+                section, fields = generate_overview(
+                    config.context,
+                    writing,
+                    info,
+                    data,
+                    rendered.sheets,
+                    rendered.texts,
+                    rendered.source_text,
+                    cache,
+                    dry_run,
+                    stats,
+                    logger,
+                )
+                if fields:
+                    purpose = fields["overviewPurpose"]
+                    marker = "<!-- excel-catalog:begin workbook-map -->"
+                    preview = patch_frontmatter(preview.replace(
+                        "\n" + marker, "\n" + section + "\n\n" + marker, 1
+                    ), fields)
             if dry_run:
                 if with_context:
                     virtual = target.parent / (".export-preview-" + uuid.uuid4().hex)
@@ -1007,15 +1230,70 @@ def run_export(
                     )
                 action.status = "exported"
             else:
-                _finish(
-                    book, data, target, previous, preview, None, root, folder, rendered, force
-                )
+                _finish(book, data, target, previous, preview, None, root, folder, rendered, force)
                 action.status = "exported"
             logger.info("[%s] %s -> %s", action.status, book, target)
         except Exception as exc:
             action.message = str(exc) + _length_hint(exc)
             logger.error("Export failed for %s: %s", book, action.message)
+        finally:
+            if writing:
+                stats["durationSeconds"] = round(time.monotonic() - started, 3)
+                if action.message:
+                    stats["status"] = "error"
+            if index:
+                if not sheet_count:
+                    # A kept or refused destination can skip extraction. The index still
+                    # describes the current workbook whenever its metadata is readable.
+                    # Whatever stops this reading (an encrypted entry raises RuntimeError)
+                    # only leaves the row's cells empty; the other workbooks go on.
+                    with contextlib.suppress(Exception), zipfile.ZipFile(book) as archive:
+                        props = read_core_properties(archive)
+                        sheet_count = str(len(read_sheets(archive)))
+                        modified_by = props.get("lastModifiedBy", "")
+                        modified = props.get("modified", "")
+                try:
+                    relative = os.path.relpath(target, index.parent).replace(os.sep, "/")
+                except ValueError:  # on another drive: no relative link leads there
+                    relative = ""
+                rows.append(
+                    [
+                        # A refused output may be another workbook's note, or outside
+                        # the output folder: only a note of this workbook is linked.
+                        # A backtick in the name would start code that swallows the link.
+                        link(book.name.replace("`", "\\`"), relative.replace("`", "%60"))
+                        if relative and action.status in {"exported", "kept", "would-export"}
+                        else literal(book.name),
+                        sheet_count,
+                        purpose,
+                        literal(modified_by),
+                        literal(modified),
+                        action.status,
+                    ]
+                )
     errors = sum(action.status == "export-error" for action in actions)
+    index_fields = {}
+    if index and index_root:
+        try:
+            index_status = _write_index(index, rows, index_root, dry_run)
+        except (OSError, UnicodeError, ContextError, NoteError) as exc:
+            logger.error("Cannot write workbook overview index %s: %s", index, exc)
+            index_status = "error"
+            errors += 1
+        index_fields = {"indexPath": str(index), "indexStatus": index_status}
+    if writing:
+        details = [action.details["overview"] for action in actions]
+        logger.info(
+            "AI overview: result=%s | reused=%d | generated=%d | duration=%.3fs | AI calls=%d",
+            "error" if errors else "success",
+            sum(item["status"] == "cached" for item in details),
+            sum(item["status"] == "written" for item in details),
+            sum(item["durationSeconds"] for item in details),
+            sum(item["aiCalls"] for item in details),
+        )
+    # Only an overview export keeps notes and writes an index; the other modes report
+    # what they always did.
+    kept = {"kept": sum(action.status == "kept" for action in actions)} if writing else {}
     return {
         "command": "export",
         "status": "error" if errors else "success",
@@ -1023,8 +1301,10 @@ def run_export(
         "files": len(actions),
         "exported": sum(action.status == "exported" for action in actions),
         "planned": sum(action.status == "would-export" for action in actions),
+        **kept,
         "errors": errors,
-        "usage": usage_totals(actions),
+        **index_fields,
+        "usage": usage_totals(actions, stage="overview" if writing else "context"),
         "results": [
             {
                 "inputPath": action.source_path,

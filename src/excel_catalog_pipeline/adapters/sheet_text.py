@@ -48,6 +48,7 @@ class TextOptions:
     line_breaks: bool = False
     # Excel tables as TableBlock, with their cells left out of the cell lines.
     tables: bool = False
+    overview_connectors: bool = False
 
 
 @dataclass
@@ -80,6 +81,7 @@ class SheetText:
     colored: list[tuple[str, str]] = field(default_factory=list)
     highlighted: list[tuple[str, str]] = field(default_factory=list)  # on a yellow fill
     status: str = "complete"
+    connectors: list[str] = field(default_factory=list)
 
 
 def _code(text: str) -> str:
@@ -275,6 +277,7 @@ def _drawing_lines(
     root: ET.Element,
     options: TextOptions | None = None,
     found: SheetText | None = None,
+    source_values: list[str] | None = None,
 ) -> list[str]:
     """One line per drawing. With marks in `options`, the text of shapes shows them, and
     `found` gets the shapes that have any."""
@@ -286,7 +289,10 @@ def _drawing_lines(
         else None
     )
     try:
-        for item in sorted(drawing_items(archive, part, root), key=_position):
+        edges = found.connectors if found and options and options.overview_connectors else None
+        for item in sorted(drawing_items(archive, part, root, connectors=edges), key=_position):
+            if source_values is not None:
+                source_values.append(item["text"])
             label = OBJECT_LABELS.get(item["kind"], "Drawing")
             where = f" at {item['cell']}" if item["cell"] else ""
             text = _literal(item["text"], options, plain)
@@ -313,6 +319,8 @@ def _drawing_lines(
         pass
     try:
         for item in legacy_shapes(archive, part, root):
+            if source_values is not None:
+                source_values.append(item["text"])
             where = f" at {item['cell']}" if item["cell"] else ""
             lines.append(f"Legacy {item['kind']}{where}: {_literal(item['text'], options, plain)}")
     except (KeyError, ET.ParseError, ValueError):
@@ -321,7 +329,8 @@ def _drawing_lines(
 
 
 def _discussion_lines(
-    archive: zipfile.ZipFile, part: str, options: TextOptions | None = None
+    archive: zipfile.ZipFile, part: str, options: TextOptions | None = None,
+    source_values: list[str] | None = None,
 ) -> list[str]:
     """Threaded comments with their replies on following lines, then cell notes.
 
@@ -331,6 +340,10 @@ def _discussion_lines(
         found, notes = discussions(archive, part)
     except (KeyError, ET.ParseError, ValueError):
         return []
+    if source_values is not None:
+        source_values.extend(item["text"] for item in notes)
+        for thread in found:
+            source_values.extend(entry["text"] for entry in (thread, *thread["replies"]))
     lines = []
     for thread in found:
         state = " [resolved]" if thread["resolved"] else ""
@@ -692,6 +705,7 @@ def _sheet_blocks(
     options: TextOptions,
     *,
     date1904: bool,
+    source_values: list[str] | None = None,
 ) -> SheetText:
     result = SheetText()
     tables = table_parts(archive, path) if options.tables else []
@@ -728,6 +742,10 @@ def _sheet_blocks(
                 text = f"{value} ({shown})" if value else f"({shown})"
             if not text:
                 continue
+            if source_values is not None:
+                source_values.append(plain)
+                if formula:
+                    source_values.append(formula)
             if strike:
                 result.struck.append((reference, value))
             if color:
@@ -785,21 +803,25 @@ def _sheet_blocks(
             f"{_column_name(table['left'])}{table['top']}:"
             f"{_column_name(table['right'])}{table['bottom']}"
         )
+        if source_values is not None:
+            source_values.extend([table["name"], *table["columns"]])
         block = TableBlock(table["name"] or "Table", area, columns, headers, rows)
         placed.append((table["top"], 0, block))
     result.lines = [item for _, _, item in sorted(placed, key=lambda entry: entry[:2])]
-    result.drawings = _drawing_lines(archive, path, root, options, result)
-    result.discussions = _discussion_lines(archive, path, options)
+    result.drawings = _drawing_lines(archive, path, root, options, result, source_values)
+    result.discussions = _discussion_lines(archive, path, options, source_values)
     return result
 
 
 def read_sheet_blocks(
-    archive: zipfile.ZipFile, sheets: list[dict[str, str]], options: TextOptions
+    archive: zipfile.ZipFile, sheets: list[dict[str, str]], options: TextOptions,
+    *, source_values: list[str] | None = None,
 ) -> dict[str, SheetText]:
     """Text of every sheet by name, without a length limit; see TextOptions.
 
     Each sheet names its part as `path` or `part`. A sheet that is not a worksheet, or
-    whose part cannot be read, has the status `unavailable`.
+    whose part cannot be read, has the status `unavailable`. When requested, source_values
+    collects original strings before presentation marks, labels or truncation.
     """
     try:
         strings = ET.fromstring(archive.read("xl/sharedStrings.xml"))
@@ -820,6 +842,6 @@ def read_sheet_blocks(
             result[name] = SheetText(status="unavailable")
             continue
         result[name] = _sheet_blocks(
-            archive, path, root, shared, styles, options, date1904=date1904
+            archive, path, root, shared, styles, options, date1904=date1904, source_values=source_values
         )
     return result

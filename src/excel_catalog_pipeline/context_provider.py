@@ -23,7 +23,7 @@ from tkn_genai_bridge import (
 )
 
 from .config import _deep_merge
-from .context_profiles import load_context_profile, render_context
+from .context_profiles import ContextProfile, load_context_profile, render_context
 from .context_source import ContextError, InputLimitError
 from .generation import reference_prompt, reference_provenance
 from .models import ContextConfig
@@ -210,6 +210,8 @@ def generate_markdown(
     stage: str = "sheet",
     on_usage: Callable[[dict[str, Any]], None] | None = None,
     on_output: Callable[[dict[str, Any]], None] | None = None,
+    writing_profile: ContextProfile | None = None,
+    format_output: Callable[[dict[str, Any]], str] | None = None,
     text_only: bool = False,
 ) -> str:
     """Generate one sheet or workbook description; `text_only` sheets come without images."""
@@ -226,7 +228,7 @@ def generate_markdown(
         raise ContextError("Sheet generation requires between 1 and generation.limits.max_images images")
     if text_only and images:
         raise ContextError("Text-only sheet generation takes no images")
-    writing = load_context_profile(config, stage=stage)
+    writing = writing_profile or load_context_profile(config, stage=stage)
     prompt = reference_prompt(writing.prompt, config) + "\nSOURCE EVIDENCE (JSON):\n" + payload
     try:
         request = GenerationRequest(
@@ -256,6 +258,7 @@ def generate_markdown(
                 attempt=attempt,
                 on_usage=on_usage,
                 on_output=on_output,
+                format_output=format_output,
             )
         except _CallFailed as failed:
             error = failed.error
@@ -271,7 +274,7 @@ def generate_markdown(
             logger.warning(
                 "Sheet %s: AI call failed (%s); retrying in %d s (retry %d of %d). "
                 "The failed call's record is now %s",
-                evidence["sheet"],
+                evidence.get("sheet", stage),
                 error.code,
                 round(wait),
                 attempt,
@@ -346,6 +349,7 @@ def _attempt(
     attempt: int,
     on_usage: Callable[[dict[str, Any]], None] | None,
     on_output: Callable[[dict[str, Any]], None] | None,
+    format_output: Callable[[dict[str, Any]], str] | None,
 ) -> str:
     """Call the provider once and journal the call, whether it succeeds or fails."""
     payload, ordinary_chars, compact = sizes
@@ -362,7 +366,7 @@ def _attempt(
         "generationSettingsSha256": plan.generation_settings_sha256,
         "inputSha256": plan.input_sha256,
         "images": [image.model_dump(mode="json") for image in plan.images],
-        "sheet": evidence["sheet"],
+        "sheet": evidence.get("sheet", writing.stage),
         "imageCount": len(images),
         "evidenceChars": len(payload),
         "ordinaryEvidenceChars": ordinary_chars,
@@ -379,7 +383,7 @@ def _attempt(
     started = time.monotonic()
     logger.info(
         "Generating sheet %s with %d images (provider=%s, model=%s).",
-        evidence["sheet"],
+        evidence.get("sheet", writing.stage),
         len(images),
         connection.provider,
         connection.model or "provider default",
@@ -389,7 +393,9 @@ def _attempt(
             result = runtime.generate(request)
         record.update(_record_fields(result.record))
         try:
-            markdown = render_context(writing, result.data)
+            markdown = (
+                format_output(result.data) if format_output else render_context(writing, result.data)
+            )
         except ContextError as exc:
             # The model may keep the rules when asked again.
             record["status"] = "failed"

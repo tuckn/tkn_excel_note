@@ -375,8 +375,39 @@ def _paragraph_runs(paragraph: ET.Element) -> list[tuple[str, tuple[bool, str | 
     return runs
 
 
+def _connector_lines(root: ET.Element) -> list[str]:
+    """Resolve endpoints within one drawing part, including shapes inside groups."""
+    names = {}
+    for shape in root.iter(X + "sp"):
+        props = shape.find(f"{X}nvSpPr/{X}cNvPr")
+        if props is not None and props.get("id"):
+            label = normalize_space("".join(t.text or "" for t in shape.iter(A + "t")))
+            names[props.get("id")] = label or props.get("name", "")
+
+    lines = []
+    for connector in root.iter(X + "cxnSp"):
+        props_path = f"{X}nvCxnSpPr/{X}cNvCxnSpPr/"
+        start = connector.find(props_path + A + "stCxn")
+        end = connector.find(props_path + A + "endCxn")
+        if start is None or end is None:
+            continue
+        left, right = names.get(start.get("id")), names.get(end.get("id"))
+        if not left or not right:
+            continue
+        line_path = f"{X}spPr/{A}ln/"
+        head, tail = (connector.find(line_path + A + tag) for tag in ("headEnd", "tailEnd"))
+        at_start = head is not None and head.get("type", "none") != "none"
+        at_end = tail is not None and tail.get("type", "none") != "none"
+        # A line without arrowheads joins the shapes, in no direction.
+        arrow = "↔" if at_start and at_end else "→" if at_start or at_end else "—"
+        if at_start and not at_end:
+            left, right = right, left
+        lines.append(f"Connector: {left} {arrow} {right}")
+    return lines
+
+
 def drawing_items(
-    archive: zipfile.ZipFile, sheet_part: str, root: ET.Element
+    archive: zipfile.ZipFile, sheet_part: str, root: ET.Element, *, connectors: list[str] | None = None
 ) -> list[dict[str, Any]]:
     """Readable text of DrawingML shapes, image alternative text and chart titles.
 
@@ -395,6 +426,8 @@ def drawing_items(
             drawing_root = ET.fromstring(archive.read(part))
         except ET.ParseError:
             continue
+        if connectors is not None:
+            connectors.extend(_connector_lines(drawing_root))
         chart_targets = dict(
             (rel_id, target) for rel_id, _, target in relationship_entries(archive, part)
         )

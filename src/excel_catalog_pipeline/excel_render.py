@@ -94,16 +94,24 @@ def _not_hidden(step: str, error: int) -> None:
 
 
 @contextmanager
-def worksheet_snapshot(snapshot: Path, sheet: str) -> Iterator[Any]:
+def workbook_snapshot(snapshot: Path) -> Iterator[Any]:
     if os.name != "nt":
         raise ContextError("Sheet rendering requires Windows and installed desktop Microsoft Excel")
     # Importing pythoncom gives this thread a COM window, after which it cannot move.
-    with _hidden_desktop(), _excel_session(snapshot, sheet) as ws:
+    with _hidden_desktop(), _excel_session(snapshot) as workbook:
+        yield workbook
+
+
+@contextmanager
+def worksheet_snapshot(snapshot: Path, sheet: str) -> Iterator[Any]:
+    with workbook_snapshot(snapshot) as workbook:
+        ws = workbook.Worksheets(sheet)
+        ws.Visible = -1
         yield ws
 
 
 @contextmanager
-def _excel_session(snapshot: Path, sheet: str) -> Iterator[Any]:
+def _excel_session(snapshot: Path) -> Iterator[Any]:
     try:
         pythoncom = importlib.import_module("pythoncom")
         client = importlib.import_module("win32com.client")
@@ -133,9 +141,7 @@ def _excel_session(snapshot: Path, sheet: str) -> Iterator[Any]:
             Notify=False,
         )
         app.Calculation = -4135
-        ws = workbook.Worksheets(sheet)
-        ws.Visible = -1
-        yield ws
+        yield workbook
     finally:
         try:
             if workbook is not None:
@@ -146,3 +152,24 @@ def _excel_session(snapshot: Path, sheet: str) -> Iterator[Any]:
                     app.Quit()
             finally:
                 pythoncom.CoUninitialize()
+
+
+def fitted_page(ws: Any, *, landscape: bool) -> Any:
+    """Set the disposable worksheet to print one fitted page per range."""
+    ws.ResetAllPageBreaks()
+    setup = ws.PageSetup
+    setup.Orientation = 2 if landscape else 1
+    setup.PaperSize = 8  # A3, fitted in both directions.
+    setup.Zoom = False
+    setup.FitToPagesWide = 1
+    setup.FitToPagesTall = 1
+    for side in ("Left", "Right", "Top", "Bottom"):
+        setattr(setup, side + "Margin", 8)
+    for side in ("Left", "Center", "Right"):
+        setattr(setup, side + "Header", "")
+        setattr(setup, side + "Footer", "")
+    setup.PrintTitleRows = ""
+    setup.PrintTitleColumns = ""
+    setup.PrintGridlines = False
+    setup.PrintHeadings = False
+    return setup

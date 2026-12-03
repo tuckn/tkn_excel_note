@@ -11,6 +11,8 @@
 | 同期・status | `status`, `command`, `changed`, `conflicts`, `errors`, `writeEnabled`, `statusCounts`, `reportPath`, `differencesPath`, `backupPath` と対象別 `results`。context実行時は`usage`。 |
 | 対象別同期結果 | `status`, `sourceRoot`, `sourcePath`, `notePath`, `workbookPath`, `message`, `conflictFields`, `fieldDifferences`, `details`。sourcePathは従来の相対パス、workbookPathは入力ルートを補った絶対パス。 |
 | export | `command`, `status`, `dryRun`, `files`, `exported`, `planned`, `errors`, `usage`, `results`。各結果の `inputPath`, `outputPath`, `status`, `message` 。`--layout split` では、シートごとのファイルを置くフォルダの `folderPath` も。`--context` では、`context.results` にシートごととブック要約の `status`（`written`=生成、`cached`=保存済みの説明を再利用、`skipped`、`error` など）、再利用した説明を作った日時 `generatedAt`、説明が次の書き出しのために保存されていることを示す `saved`、やり直した場合の呼び出し回数 `attempts` も。 |
+| export の概要 | `kept` は詳しい説明を残した冊数。フォルダでは `indexPath` と `indexStatus`（`written`・`would-write`・`error`）を返します。一覧だけ失敗しても終了コードは1です。 |
+| 各ブックの `overview` | `status` は生成が `written`、再利用が `cached`、既存の詳しい説明を残すと `kept`。予定は `would-generate`・`would-reuse`。失敗は `error` です。`aiCalls` はやり直しを含む呼び出し数、`images` は概要に添えた画像数、`textOnly` は文字だけかどうか、`truncatedSheets` は字数上限で文字を切ったシート名（表の行を間引いただけの場合は含まない）、`droppedDocuments` は根拠を確認できず除いた資料名の件数、`inputChars` は送信する根拠データの文字数です。`durationSeconds`・`renderSeconds`・`aiSeconds` は順に全体・画像化・AI の秒数です。全体の `usage` に概要の呼び出しも含みます。 |
 | 設定操作 | initは `status`, `command`, `configPath`。listは既存の `config`, `loaded_sources`, `winning_sources` と選択profile・schema情報。 |
 | workbook list-sheets | `command`, `status`, `sheets`。 |
 | エラー | `status`, `command`, `message` と分かる範囲の `configPath`, `inputPath`, `workbookPath`, `sourceId`, `targetPath`。パスを文章から抽出する必要はありません。 |

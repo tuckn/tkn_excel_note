@@ -813,3 +813,18 @@ def test_refused_description_stays_saved_until_another_replaces_it(exporting, ca
     code, result = export(capsys, book, "--force")
     assert code == 0 and statuses(result) == ["cached", "written", "written"]
     assert (notes / "output.json").read_bytes() != refused
+
+
+def test_full_mode_and_context_alias_write_the_same_note(exporting, capsys, monkeypatch):
+    book, calls, _ = exporting
+    target = book.with_suffix(".xlsx.md")
+    for module in (context, export_module):
+        monkeypatch.setattr(module, "utc_now", lambda: "2026-01-01T10:00:00+00:00")
+    assert export(capsys, book)[0] == 0
+    expected = target.read_bytes()
+    assert b"overviewPurpose:" not in expected and b"overviewProfile:" not in expected
+    assert b"overviewGeneratedAt:" not in expected and b"Overview only:" not in expected
+    for options in ([], ["--context"]):
+        assert cli.main(["export", str(book), "--mode", "full", "--force", *options]) == 0
+        assert target.read_bytes() == expected
+    assert calls == ["Data", "Notes", "workbook"]

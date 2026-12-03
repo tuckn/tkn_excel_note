@@ -92,28 +92,29 @@ def _context_profile_name(value: str) -> str:
     return value
 
 
-def _add_generation_options(parser: argparse.ArgumentParser) -> None:
+def _add_generation_options(parser: argparse.ArgumentParser, *, export: bool = False) -> None:
+    required = "Requires --context or --mode overview/full." if export else "Requires --context."
     parser.add_argument(
         "--generator",
-        help="Named generation settings; CLI > source > generation.default_generator. Requires --context.",
+        help="Named generation settings; CLI > source > generation.default_generator. " + required,
     )
     parser.add_argument(
         "--reference",
         action="append",
         default=[],
-        help="Supplementary background text, repeatable; workbook evidence takes precedence. Requires --context.",
+        help="Supplementary background text, repeatable; workbook evidence takes precedence. " + required,
     )
     parser.add_argument(
         "--reference-file",
         type=Path,
         action="append",
         default=[],
-        help="UTF-8 supplementary reference file, repeatable and combinable with --reference. Requires --context.",
+        help="UTF-8 supplementary reference file, repeatable and combinable with --reference. " + required,
     )
     parser.add_argument(
         "--no-reference",
         action="store_true",
-        help="Disable all references for this invocation. Requires --context; cannot combine with reference inputs.",
+        help="Disable all references for this invocation; cannot combine with reference inputs. " + required,
     )
 
 
@@ -127,8 +128,8 @@ def _generation_arguments(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
-def _check_generation_options(args: argparse.Namespace) -> None:
-    if not args.context and (
+def _check_generation_options(args: argparse.Namespace, *, mode: str | None = None) -> None:
+    if not args.context and mode not in {"overview", "full"} and (
         args.sheet
         or args.profile
         or args.generator is not None
@@ -136,7 +137,8 @@ def _check_generation_options(args: argparse.Namespace) -> None:
         or args.reference_file
         or args.no_reference
     ):
-        raise ConfigError("--sheet, --profile, --generator and reference options require --context")
+        hint = " or --mode overview/full" if mode else ""
+        raise ConfigError("--sheet, --profile, --generator and reference options require --context" + hint)
     if args.no_reference and (args.reference or args.reference_file):
         raise ConfigError("--no-reference cannot be combined with --reference or --reference-file")
 
@@ -299,6 +301,8 @@ def build_parser() -> argparse.ArgumentParser:
     export.add_argument(
         "input_path", type=Path, help="One Excel file or a folder to search recursively."
     )
+    export.add_argument("--mode", choices=("text", "overview", "full"),
+                        help="Extract text, add one workbook overview, or describe individual sheets.")
     export_targets = export.add_mutually_exclusive_group()
     export_targets.add_argument(
         "--output",
@@ -360,22 +364,22 @@ def build_parser() -> argparse.ArgumentParser:
     export_reuse.add_argument(
         "--regenerate",
         action="store_true",
-        help="With --context: describe every sheet again instead of reusing saved "
+        help="With overview/full: generate again instead of reusing saved "
         "descriptions, and replace what is saved.",
     )
     export_reuse.add_argument(
         "--no-cache",
         action="store_true",
-        help="With --context: neither reuse nor save descriptions.",
+        help="With overview/full: neither reuse nor save descriptions.",
     )
     export.add_argument(
         "--cache-dir",
         type=Path,
-        help="With --context: folder for saved descriptions (sheet images, extracted text "
+        help="With overview/full: folder for saved descriptions (sheet images, extracted text "
         "and AI output); default: the user's cache folder.",
     )
 
-    _add_generation_options(export)
+    _add_generation_options(export, export=True)
 
     push = commands.add_parser(
         "push",
@@ -755,9 +759,14 @@ def _execute(
             emit(result)
             return 0
         if args.command == "export":
-            _check_generation_options(args)
-            if not args.context and (args.regenerate or args.no_cache or args.cache_dir):
-                raise ConfigError("--regenerate, --no-cache and --cache-dir require --context")
+            mode = args.mode or ("full" if args.context else "text")
+            if args.context and mode != "full":
+                raise ConfigError("--context can only be combined with --mode full")
+            if args.sheet and mode != "full":
+                raise ConfigError("--sheet requires --mode full or --context")
+            _check_generation_options(args, mode=mode)
+            if mode == "text" and (args.regenerate or args.no_cache or args.cache_dir):
+                raise ConfigError("--regenerate, --no-cache and --cache-dir require --context or --mode overview/full")
             if args.no_cache and args.cache_dir is not None:
                 raise ConfigError("--no-cache cannot be combined with --cache-dir")
             if args.no_marks and args.all_colors:
@@ -778,6 +787,7 @@ def _execute(
                 regenerate=args.regenerate,
                 cache_dir=args.cache_dir,
                 with_context=args.context,
+                mode=mode,
                 sheet_names=args.sheet,
                 dry_run=args.dry_run,
                 force=args.force,

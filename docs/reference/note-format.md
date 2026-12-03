@@ -99,7 +99,7 @@ uv run python -m excel_catalog_pipeline.note_migration --root "C:\path\to\notes\
 
 | 項目 | 内容 |
 | --- | --- |
-| `type` / `schemaVersion` | `ExcelExport` / `"2.1"`。`"2.1"` で書式の印を変更（色の印を赤の文字だけにし、黄色の塗りの印 `==…==` と、図形の中の文字の印を追加）。`"2.0"` で本文の「Extracted Text」の形式を変更し（非互換）、`layout` を追加。`"1.1"` では `lastModifiedBy` と、`--context` なしの本文の1行を追加 |
+| `type` / `schemaVersion` | `ExcelExport` / `"2.2"`。3モード共通で、`"2.2"` から概要を記録できます。`"2.1"` で書式の印を変更（色の印を赤の文字だけにし、黄色の塗りの印 `==…==` と、図形の中の文字の印を追加）。`"2.0"` で本文の「Extracted Text」の形式を変更し（非互換）、`layout` を追加。`"1.1"` では `lastModifiedBy` と、`--context` なしの本文の1行を追加 |
 | `title`、`subject`、`author`、`keywords`、`categories`、`comments` | Excel の文書プロパティ。タイトルが空の場合はファイル名（拡張子なし） |
 | `lastModifiedBy` | Excel の文書プロパティの最終更新者（`docProps/core.xml`）。ないときは `""` |
 | `sourceFileName` | 拡張子付きのファイル名 |
@@ -107,8 +107,9 @@ uv run python -m excel_catalog_pipeline.note_migration --root "C:\path\to\notes\
 | `sourceCreated` / `sourceModified` | Excel の作成日時・更新日時 |
 | `sourceSnapshotSha256` | 読み取ったブックのファイルの SHA-256 ハッシュ値 |
 | `generatedAt` | 書き出した日時（UTC） |
-| `generationMethod` | `--context` ありなら `context`、なしなら `text` |
-| `contextStatus` | AI の説明の状態。`--context` なしでは `not-generated` |
+| `generationMethod` | 文字の抽出は `text`、概要は `overview`、詳しい説明は `context` |
+| `overviewPurpose` / `overviewGeneratedAt` / `overviewProfile` | 概要モードだけ。1行の目的、概要を作った日時（UTC）、文章の profile 名 |
+| `contextStatus` | シートごとの AI 説明の状態。文字の抽出と概要では `not-generated` |
 | `layout` | `single`（1つの Markdown）または `split`（目次と、フォルダ `<ファイル名>.d` のファイル） |
 | `extractedSheets` | 文字を抽出したワークシートの一覧 |
 | `unsupportedSheets` | チャートシートなど、抽出に対応していないシートの一覧 |
@@ -116,12 +117,12 @@ uv run python -m excel_catalog_pipeline.note_migration --root "C:\path\to\notes\
 `--context` を指定した場合は、代理ノートと同じ `context` で始まる項目と、説明を反映した日時 `updated`（UTC）も記録します。
 `sourceId`、`noteId`、`sourceRoot` は持たないため、同期の対象として識別されません。
 
-次は `--context` なしで書き出した Frontmatter の例です（値は架空）。
+次は文字の抽出モードで書き出した Frontmatter の例です（値は架空）。
 
 ```markdown
 ---
 type: ExcelExport
-schemaVersion: "2.1"
+schemaVersion: "2.2"
 title: example
 subject: ""
 author: Example User
@@ -148,6 +149,14 @@ unsupportedSheets: []
 `sourceCreated` / `sourceModified` は Excel の文書プロパティの値をそのまま記録し、代理ノートと異なり日本時間・秒単位へ変換しません。
 `generatedAt` などツールが記録する日時は、UTC・マイクロ秒付きです。
 空文字列は `""`、空配列は `[]` です。`type`・`title` などその他の文字列は、代理ノートと同じく引用符が必要な値だけをダブルクォート（バックスラッシュを含む値はシングルクォート）で囲みます。
+
+### 概要モードの本文と一覧
+
+`generationMethod: overview` では、タイトルと `Overview only:` で始まる案内に続いて「概要」を置きます。目的、短い説明、非表示を含む全シートの役割、本文に名前があるほかの資料、版の手がかり、不確実な点（ある場合）の順です。ほかの資料は一緒に読むファイルや仕様書などを優先し、最大10件を載せます。版の手がかりは版番号・日付・改版履歴の最終行から最大5件で、その先頭には別に、文書プロパティにある最終更新者と更新日時を載せます。不確実な点は読むかどうかの判断に関わる最大3件です。節末の HTML コメントで生成日時、接続先、モデル、profile を確認できます。その下に Workbook Map と抽出した文字が続きます。シート説明は生成しないため、`contextStatus` は `not-generated` です。
+
+フォルダの一覧 `excel-overview.md` の Frontmatter は `type: ExcelExportIndex`、`schemaVersion: "1.0"`、`generatedAt`、`workbooks`（対象の冊数）です。本文の見出しは `# Excel workbooks overview`。表には処理順に、ノートへの相対リンク、シート数、目的、最終更新者、更新日時、結果（`exported`・`kept`・`export-error`）を載せます。
+
+表は `<!-- excel-catalog:begin workbook-index -->` と `<!-- excel-catalog:end workbook-index -->` で囲みます。同じフォルダを書き出し直すと、この2行の間の表と、Frontmatter の `generatedAt`・`workbooks` だけを置き換えます。マーカーの外に書いたメモと、足した Frontmatter の項目は残します。マーカーを消した一覧と、`type` が `ExcelExportIndex` でない同名のファイルは置き換えず、一覧だけをエラーにします。
 
 ## 本文の構成
 
@@ -184,8 +193,8 @@ unsupportedSheets: []
 - 「シート要約」は必ず出力します。「結論」「要点」「内容」「不確実な点」は、該当する内容がなければ省略します。
 - 「内容」の下の見出しは、シートの内容に応じて AI が構成します。
 - 「出典画像」には、AI に送ったシート画像へのリンクを置きます。画像はノートと同じフォルダの `img/` にあり、相対パスで参照します。
-- `--context` なしの新規出力では、「シート」の下にシート名と `#### Extracted Text` を置き、「Workbook Map」はタイトル直下に置きます。ブック要約・使用profile・シート要約などのAI生成欄は作りません。
-- `export` を `--context` なしで実行した場合は、タイトルと「Workbook Map」の間に、AI の説明がなく文字の抽出だけであることを示す1行 `No AI descriptions: this note has extracted text only (exported without --context).` を置きます。代理ノート（`pull`）と、`--context` で書き出した Markdown には置きません。
+- 文字の抽出だけの新規出力では、「シート」の下にシート名と `#### Extracted Text` を置き、「Workbook Map」はタイトル直下に置きます。ブック要約・使用profile・シート要約などのAI生成欄は作りません。
+- `export` の文字の抽出モードでは、タイトルと「Workbook Map」の間に、AI の説明がなく文字の抽出だけであることを示す1行 `No AI descriptions: this note has extracted text only (exported without --context).` を置きます。代理ノート（`pull`）と、`--context` で書き出した Markdown には置きません。
 - 通常の `pull` は、過去のcontextと使用profile表示を保持して抽出テキストだけ更新します。手編集した要約も保持します。
 - 一部シートだけ `--context` で生成した場合も、各シートの枠と抽出欄は共通です。未解析シートにはAI生成欄を追加しません。
 
@@ -321,7 +330,7 @@ Excel のテーブル：
 
 ## Workbook Map
 
-Workbook Map はタイトル直下に配置し、シートごとの範囲や要素の数を最初に確認できる表です。
+Workbook Map はタイトルの下（概要モードでは「概要」の後）に置く表で、シートごとの範囲や要素の数を最初に確認できます。
 保存済みのブックのファイルから直接集計するため、Excel の起動や AI は使いません。
 非表示のシートも集計し、文字の抽出上限には影響されません。
 

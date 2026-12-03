@@ -110,7 +110,7 @@ def run_ai_pull(
     return actions
 
 
-def usage_totals(actions: list[Action]) -> dict[str, Any]:
+def usage_totals(actions: list[Action], *, stage: str = "context") -> dict[str, Any]:
     totals: dict[str, Any] = {
         "calls": 0,
         "inputTokens": 0,
@@ -119,7 +119,7 @@ def usage_totals(actions: list[Action]) -> dict[str, Any]:
         "reasoningTokens": 0,
     }
     for action in actions:
-        usage = action.details.get("context", {}).get("usage", {})
+        usage = action.details.get(stage, {}).get("usage", {})
         for key in totals:
             value = usage.get(key, 0)
             totals[key] = (

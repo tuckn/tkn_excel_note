@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .context_source import ContextError, ImageLimitError, SheetSkipError
-from .excel_render import worksheet_snapshot
+from .excel_render import fitted_page, worksheet_snapshot
 from .models import ContextConfig
 from .render_process import run_with_time_limit
 
@@ -253,22 +253,7 @@ def _render_in_excel(
         evidence["nativeShapes"] = native_shapes
         evidence["layoutPolicy"] = LAYOUT_POLICY
         regions = tile_boxes(boxes, config)
-        ws.ResetAllPageBreaks()
-        setup = ws.PageSetup
-        setup.Orientation = 2
-        setup.PaperSize = 8  # A3 landscape, fitted in both directions per region.
-        setup.Zoom = False
-        setup.FitToPagesWide = 1
-        setup.FitToPagesTall = 1
-        for side in ("Left", "Right", "Top", "Bottom"):
-            setattr(setup, side + "Margin", 8)
-        for side in ("Left", "Center", "Right"):
-            setattr(setup, side + "Header", "")
-            setattr(setup, side + "Footer", "")
-        setup.PrintTitleRows = ""
-        setup.PrintTitleColumns = ""
-        setup.PrintGridlines = False
-        setup.PrintHeadings = False
+        setup = fitted_page(ws, landscape=True)
         result = []
         for index, region in enumerate(regions):
             name = f"{index + 1:03d}"
