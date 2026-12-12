@@ -9,8 +9,10 @@
 
 1. 組み込みの既定値。
 2. ユーザー共通の設定 `~/.tkn/excel_note/config.yaml`。`config init` で作成します。
-3. コマンドを実行したフォルダの `.tkn/config.yaml`。
+3. コマンドを実行したフォルダの `.tkn/excel_note/config.yaml`。
 4. `--config` で指定したファイル。
+
+前の場所の `./.tkn/config.yaml` は読みません。ホームフォルダで実行すると、作業フォルダの設定はユーザー設定と同じファイルになるため、ユーザー設定として1回だけ読みます。
 
 `generation` のような項目の集まりは、ファイルをまたいで項目単位で上書きします。
 一方、`sources` と、`include` / `ignore` / `prompt_profile_dirs` のような一覧は、後のファイルに書くと全体を置き換えます。
@@ -189,7 +191,7 @@ cover:
 AI の接続先・モデル・認証は、同じファイルの `genai_profiles` で管理します。
 Bridge の共有設定 `~/.tkn/genai_bridge/config.yaml` は読み込みません。
 アプリ自身の設定の優先順位（組み込み → ユーザー専用 → CWD → 明示ファイル）は維持します。
-CWD の `.tkn/config.yaml` もこのアプリの設定として読み、Bridge の設定ファイルとしては読みません。
+CWD の `.tkn/excel_note/config.yaml` もこのアプリの設定として読み、Bridge の設定ファイルとしては読みません。
 
 ```yaml
 genai_profiles:

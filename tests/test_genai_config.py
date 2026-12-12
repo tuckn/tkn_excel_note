@@ -44,7 +44,7 @@ def test_inline_plan_never_reads_bridge_config(isolated, monkeypatch, provider):
     monkeypatch.setattr(bridge_config, "load_config", unexpected)
     monkeypatch.setattr(bridge_config, "load_profile", unexpected)
     monkeypatch.setattr(Runtime, "generate", unexpected)
-    path = write(isolated / ".tkn/config.yaml", {
+    path = write(isolated / ".tkn/excel_note/config.yaml", {
         "schema_version": "3.0.0",
         "genai_profiles": {"custom": {"provider": provider, "model": "example-model"}},
         "generation": {"genai_profile": "custom", "overrides": {"timeout_seconds": 45}},

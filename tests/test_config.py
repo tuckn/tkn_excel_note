@@ -42,7 +42,7 @@ def source_settings(tmp_path: Path, *, workbooks: dict | None = None, notes: dic
 def test_config_precedence(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     global_path = tmp_path / "global.yaml"
     cwd = tmp_path / "cwd"
-    local_path = cwd / ".tkn" / "config.yaml"
+    local_path = cwd / ".tkn" / "excel_note" / "config.yaml"
     explicit = tmp_path / "explicit.yaml"
     write_config(global_path, "global", 100)
     write_config(local_path, "local", 200)
@@ -320,8 +320,8 @@ def test_generation_layer_precedence(tmp_path, monkeypatch):
     shared.write_text(
         "generation:\n  overrides:\n    model: base-model\n    timeout_seconds: 600\n"
     )
-    project = tmp_path / ".tkn" / "config.yaml"
-    project.parent.mkdir()
+    project = tmp_path / ".tkn" / "excel_note" / "config.yaml"
+    project.parent.mkdir(parents=True)
     project.write_text("generation:\n  overrides:\n    model: project-model\n")
     explicit = tmp_path / "explicit.yaml"
     explicit.write_text("generation:\n  overrides:\n    model: explicit-model\n")
@@ -527,3 +527,18 @@ def test_retries_default_and_bounds():
     for value in (-1, 6, True, "2", None):
         with pytest.raises(ConfigError, match="generation.retries"):
             config_module.validate_config({**config_module.DEFAULT_CONFIG, "generation": {"retries": value}})
+
+
+def test_previous_working_folder_location_is_not_read(tmp_path, monkeypatch):
+    previous = tmp_path / ".tkn" / "config.yaml"
+    previous.parent.mkdir()
+    previous.write_text("another_application: true\n", encoding="utf-8")
+    monkeypatch.setattr(config_module, "global_config_path", lambda: tmp_path / "missing")
+    assert load_config(cwd=tmp_path).loaded_files == ()
+
+
+def test_home_folder_reads_the_user_config_once(tmp_path, monkeypatch):
+    user = tmp_path / ".tkn" / "excel_note" / "config.yaml"
+    write_config(user, "user", 100)
+    monkeypatch.setattr(config_module, "global_config_path", lambda: user)
+    assert load_config(cwd=tmp_path).loaded_files == (user,)

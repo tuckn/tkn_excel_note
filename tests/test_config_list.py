@@ -112,8 +112,8 @@ generation:
 
 def test_config_list_tracks_each_layer_and_replaced_source_defaults(tmp_path, capsys):
     user = tmp_path / "user.yaml"
-    local = tmp_path / ".tkn" / "config.yaml"
-    local.parent.mkdir()
+    local = tmp_path / ".tkn" / "excel_note" / "config.yaml"
+    local.parent.mkdir(parents=True)
     explicit = tmp_path / "explicit.yaml"
     user.write_text('''schema_version: "3.0.0"
 sources:

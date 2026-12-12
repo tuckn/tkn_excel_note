@@ -32,7 +32,7 @@ from .models import (
     default_genai_profiles,
 )
 from .note_resources import NoteResourceError, load_note_template
-from .paths import global_config_path
+from .paths import global_config_path, project_config_path
 from .thumbnail_settings import validate_cover_image
 
 SCHEMA_VERSION = "3.0.0"
@@ -394,7 +394,11 @@ def _record_origins(
 
 def load_config(*, explicit: Path | None = None, cwd: Path | None = None) -> AppConfig:
     cwd = (cwd or Path.cwd()).resolve()
-    candidates = [global_config_path(), cwd / ".tkn" / "config.yaml"]
+    candidates = [global_config_path()]
+    project = project_config_path(cwd)
+    # In the home folder both paths name the same file: read it once, as the user config.
+    if project.resolve() != global_config_path().resolve():
+        candidates.append(project)
     if explicit is not None:
         candidates.append(explicit.expanduser().resolve())
 

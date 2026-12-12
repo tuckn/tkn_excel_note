@@ -20,6 +20,10 @@ def global_config_path() -> Path:
     return app_root() / "config.yaml"
 
 
+def project_config_path(cwd: Path) -> Path:
+    return cwd / ".tkn" / APPLICATION_ID / "config.yaml"
+
+
 def state_root() -> Path:
     return app_root() / "state"
 

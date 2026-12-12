@@ -139,8 +139,8 @@ def test_migration_readonly_and_interrupt(monkeypatch, tmp_path, capsys, json_mo
 
 @pytest.mark.parametrize("json_mode", [False, True])
 def test_autoload_error_reports_config_path(tmp_path, capsys, json_mode):
-    local = tmp_path / ".tkn" / "config.yaml"
-    local.parent.mkdir()
+    local = tmp_path / ".tkn" / "excel_note" / "config.yaml"
+    local.parent.mkdir(parents=True)
     local.write_text("unknown: true", encoding="utf-8")
     assert cli.main(["config", "list", *(["--json"] if json_mode else [])]) == 3
     out = capsys.readouterr().out

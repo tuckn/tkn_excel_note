@@ -221,7 +221,7 @@ AI の説明の質は高かった。
 - 11：Excel のテーブルを、行番号と列の記号を付けた Markdown の表にした。見た目だけの表（Excel のテーブルでない表）、結合セル、2段以上の見出しは未対応。「表の中身を言い換えない」という AI への指示は、プロンプトの変更になるため入れていない。
 - 3：`--layout split` で、目次・シートごとのファイル・大きい表の JSONL・修正の痕跡の一覧（`changes.md`）に分けて書き出せるようにした。CSV での出力と、複数のブックをまたぐ ID の索引は未対応。
 - 「現状」の訂正：`export` の Extracted Text は、セル1つに1行の形だった（3 と 11 に書いた `- B5: … | C5: …` は `pull` の形）。今回、`export` も `pull` と同じ形にした。
-- 「確かめていないこと」のうち、次を確かめた。`pull` は、スレッド形式のコメントを、Excel が保存する互換用のメモ（定型文付き）から出力していた。プロジェクトのフォルダの設定（実行したフォルダの `.tkn/config.yaml` の `generation.default_generator`）は、`export` も読む。
+- 「確かめていないこと」のうち、次を確かめた。`pull` は、スレッド形式のコメントを、Excel が保存する互換用のメモ（定型文付き）から出力していた。プロジェクトのフォルダの設定（実行したフォルダの `.tkn/config.yaml`（2026-12-12からは `.tkn/excel_note/config.yaml`）の `generation.default_generator`）は、`export` も読む。
 
 2026-11-30 に、候補 2・4 を実装した（`CHANGELOG.md` の `Unreleased` と `docs/guides/sheet-content.md` を参照）。
 
