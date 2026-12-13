@@ -190,7 +190,9 @@ def _replace_managed(body: str, block: ManagedBlock) -> str:
     return body + separator + block.text + "\n"
 
 
-def _render_map(workbook: WorkbookInfo) -> str:
+def _render_map(
+    workbook: WorkbookInfo, *, drawing_ranges: dict[str, str | None] | None = None
+) -> str:
     if workbook.read_status != "ok":
         return f"- readStatus: {workbook.read_status}"
     if not workbook.sheets:
@@ -216,6 +218,9 @@ def _render_map(workbook: WorkbookInfo) -> str:
         "| Sheet | ID | State | Stored range | Content range | Populated cells | Tables | Shapes | Images | Charts | Notes |",
         "| --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |",
     ]
+    if drawing_ranges is not None:
+        rows[0] = rows[0].replace("Content range |", "Content range | Range with drawings |")
+        rows[1] = rows[1].replace("| ---:", "| --- | ---:", 1)
     for sheet in workbook.sheets:
         inventory = workbook.sheet_inventory.get(sheet.get("sheetId", ""))
         values: list[object] = [
@@ -233,6 +238,8 @@ def _render_map(workbook: WorkbookInfo) -> str:
             "charts",
         ):
             values.append(getattr(inventory, field) if inventory else None)
+            if field == "content_range" and drawing_ranges is not None:
+                values.append(drawing_ranges.get(sheet.get("name", "")))
         values.append("; ".join(inventory.warnings) if inventory else "Inventory unavailable")
         rows.append("| " + " | ".join(cell(value) for value in values) + " |")
     rows.extend(
@@ -243,6 +250,8 @@ def _render_map(workbook: WorkbookInfo) -> str:
             "unknown: unavailable or unsupported; —: empty. Saved-file facts only; no Excel or AI execution.",
         ]
     )
+    if drawing_ranges is not None:
+        rows.insert(-2, "Range with drawings: content range plus visible shapes, images, charts and connectors.")
     return "\n".join(rows)
 
 

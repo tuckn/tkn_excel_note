@@ -105,7 +105,7 @@ def test_export_frontmatter_quotes_dates_versions_and_path(environment, created,
     header = _header(book.with_name(book.name + ".md"))
     lines = header.splitlines()
     path = str(book.resolve())
-    assert {"type: ExcelExport", "title: Example title", 'schemaVersion: "2.2"'} <= set(lines)
+    assert {"type: ExcelExport", "title: Example title", 'schemaVersion: "3.0"'} <= set(lines)
     # Values keep their original precision and offsets; only the quoting is fixed.
     assert f'sourceCreated: "{created}"' in lines and f'sourceModified: "{modified}"' in lines
     assert re.search(r'^generatedAt: "\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}\+00:00"$', header, re.M)
@@ -115,7 +115,7 @@ def test_export_frontmatter_quotes_dates_versions_and_path(environment, created,
     assert re.search(r'^sourceSnapshotSha256: "[0-9a-f]{64}"$', header, re.M)
     # A YAML 1.1 loader with timestamp resolution must still read plain strings.
     loaded = yaml.safe_load(header)
-    assert loaded["schemaVersion"] == "2.2" and loaded["sourceFullPath"] == path
+    assert loaded["schemaVersion"] == "3.0" and loaded["sourceFullPath"] == path
     assert (loaded["sourceCreated"], loaded["sourceModified"]) == (created, modified)
     assert isinstance(loaded["generatedAt"], str) and loaded["subject"] == ""
 
@@ -144,7 +144,7 @@ def test_context_export_quotes_added_timestamps_and_fingerprint(environment):
         assert re.search(rf'^{key}: "[^"]+\+00:00"$', header, re.M), key
     for key in ("sourceSnapshotSha256", "contextSourceFingerprint"):
         assert re.search(rf'^{key}: "[0-9a-f]{{64}}"$', header, re.M), key
-    assert 'schemaVersion: "2.2"' in header.splitlines()
+    assert 'schemaVersion: "3.0"' in header.splitlines()
     assert re.search(r"^sourceFullPath: '[^']+'$", header, re.M)
     loaded = yaml.safe_load(header)
     assert all(isinstance(loaded[key], str) for key in ("updated", "contextGeneratedAt"))
@@ -930,12 +930,12 @@ def test_split_layout_lists_yellow_fills_of_cells_and_shapes(environment):
     folder = book.with_name(book.name + ".d")
     changes = (folder / "changes.md").read_text(encoding="utf-8")
     assert (
-        "### Yellow fill\n\n- D2: =={color:FF0000}Rich label{/color}==\n"
+        "### Yellow fill\n\n- D2:     =={color:FF0000}Rich label{/color}==\n"
         "- Shape at B2: ==~~old~~ {color:FF0000}new{/color} blue== / "
         "==\\~\\~second\\~\\~==\n"
         "- Shape group at A6: plain / ==marked== / ==pale==\n" in changes
     )
     assert "### Struck through\n\n- Shape at B2: " in changes
     sheet = (folder / "sheets" / "01_Data.md").read_text(encoding="utf-8")
-    assert "| D2: =={color:FF0000}Rich label{/color}==\n" in sheet
+    assert "| D2:     =={color:FF0000}Rich label{/color}==\n" in sheet
     assert "- Shape group at A6: plain / ==marked== / ==pale==\n" in sheet

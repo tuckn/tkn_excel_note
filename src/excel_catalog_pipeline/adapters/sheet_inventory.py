@@ -20,22 +20,25 @@ def _xml(archive: ZipFile, path: str) -> ET.Element:
     return ET.fromstring(archive.read(path))
 
 
-def _target(archive: ZipFile, part: str, rel_id: str | None) -> str:
+def _targets(archive: ZipFile, part: str) -> dict[str, str]:
+    """Index once per part, even when thousands of pictures share the sheet."""
     folder, name = posixpath.split(part)
+    targets = {}
+    seen = set()
     for rel in _xml(archive, f"{folder}/_rels/{name}.rels"):
-        if rel.get("Id") == rel_id and rel_id:
-            if rel.get("TargetMode") == "External":
-                raise ValueError("External relationship")
-            target = rel.get("Target", "")
-            path = (
+        # Keep the first relationship, just as the original sequential lookup did.
+        key = rel.get("Id")
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        target = rel.get("Target", "")
+        if target and rel.get("TargetMode") != "External":
+            targets[key] = (
                 posixpath.normpath(posixpath.join(folder, target))
                 if not target.startswith("/")
                 else target.lstrip("/")
             )
-            if not target or path not in archive.namelist():
-                raise ValueError("Missing relationship target")
-            return path
-    raise ValueError("Missing relationship")
+    return targets
 
 
 def _column(number: int) -> str:
@@ -96,6 +99,16 @@ def uncounted_objects(root: ET.Element) -> list[str]:
 def _drawings(archive: ZipFile, part: str, root: ET.Element) -> tuple[int, int, int]:
     shapes = images = charts = 0
 
+    targets: dict[str, str] | None = None
+
+    def check_target(identifier: str | None, part: str) -> None:
+        nonlocal targets
+        if targets is None:
+            targets = _targets(archive, part)
+        if not identifier:
+            raise ValueError("Missing relationship")
+        archive.getinfo(targets[identifier])
+
     def visit(node: ET.Element, drawing_part: str) -> None:
         nonlocal shapes, images, charts
         if node.tag in {
@@ -108,21 +121,24 @@ def _drawings(archive: ZipFile, part: str, root: ET.Element) -> tuple[int, int, 
             shapes += 1
         elif node.tag == X + "pic":
             blip = node.find(f".//{A}blip")
-            _target(archive, drawing_part, blip.get(R + "embed") if blip is not None else None)
+            check_target(blip.get(R + "embed") if blip is not None else None, drawing_part)
             images += 1
         elif node.tag == X + "graphicFrame":
             chart = node.find(f".//{C}chart")
             if chart is None:
                 raise ValueError("Unsupported graphic frame")
-            _target(archive, drawing_part, chart.get(R + "id"))
+            check_target(chart.get(R + "id"), drawing_part)
             charts += 1
         elif node.tag not in {
             X + name for name in ("from", "to", "pos", "ext", "clientData", "nvGrpSpPr", "grpSpPr")
         }:
             raise ValueError("Unsupported drawing object")
 
-    for drawing in root.findall(S + "drawing"):
-        path = _target(archive, part, drawing.get(R + "id"))
+    drawings = root.findall(S + "drawing")
+    paths = _targets(archive, part) if drawings else {}
+    for drawing in drawings:
+        targets = None
+        path = paths[drawing.get(R + "id", "")]
         visit(_xml(archive, path), path)
     return shapes, images, charts
 
@@ -151,8 +167,9 @@ def read_inventory(archive: ZipFile, part: str) -> SheetInventory:
         result.warnings.append("Cell inventory unavailable")
     try:
         tables = root.findall(f"{S}tableParts/{S}tablePart")
+        table_targets = _targets(archive, part) if tables else {}
         for table in tables:
-            path = _target(archive, part, table.get(R + "id"))
+            path = table_targets[table.get(R + "id", "")]
             if _xml(archive, path).tag != S + "table":
                 raise ValueError("Invalid table")
         result.tables = len(tables)
@@ -161,6 +178,6 @@ def read_inventory(archive: ZipFile, part: str) -> SheetInventory:
     try:
         result.shapes, result.images, result.charts = _drawings(archive, part, root)
         result.warnings.extend(uncounted_objects(root))
-    except (KeyError, ET.ParseError, ValueError):
+    except (LookupError, ET.ParseError, ValueError, RecursionError):
         result.warnings.append("Drawing inventory unavailable or unsupported")
     return result

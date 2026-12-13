@@ -36,6 +36,7 @@ LARGE_TABLE_CHARS = 8000
 INVALID_NAME = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 RESERVED_NAME = re.compile(r"(?i)CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9]")
 MANIFEST = "manifest.json"
+DRAWINGS = "drawings.jsonl"
 
 
 def safe_name(name: str, fallback: str) -> str:
@@ -108,6 +109,14 @@ def extraction_body(
     if not parts:
         return "No text extracted."
     legend = EXTRACTION_LEGEND
+    if sheet.has_merged_cells:
+        legend += " A range like B2:B5 marks merged cells."
+    if any(line.startswith("Image at ") for line in sheet.drawings):
+        legend += " `Image at` gives the occupied cells (the group for grouped images)."
+    if any(line.startswith("Chart at ") for line in sheet.drawings):
+        legend += " `Chart at` gives the occupied cells."
+    if any(line.startswith("Connector: ") for line in sheet.drawings):
+        legend += " `Connector`: → points to the target, ↔ points both ways, — has no arrowhead."
     if marks:
         legend += " " + (ALL_COLORS_LEGEND if all_colors else MARKS_LEGEND)
     return "\n\n".join([legend, *parts])
@@ -150,6 +159,13 @@ def plan_split(sheets: list[dict[str, str]], texts: dict[str, SheetText]) -> Spl
                 json.dumps(record, ensure_ascii=False) + "\n"
                 for record in table_records(table, sheet["name"])
             )
+    drawings = [
+        json.dumps({"sheet": sheet["name"], **record}, ensure_ascii=False, separators=(",", ":"))
+        for sheet in sheets if sheet["name"] in texts
+        for record in texts[sheet["name"]].drawing_records
+    ]
+    if drawings:
+        plan.files[DRAWINGS] = '{"_file":"drawings","_schemaVersion":"1.0"}\n' + "\n".join(drawings) + "\n"
     return plan
 
 
@@ -316,4 +332,7 @@ def split_note(
         + "Lists of them: "
         + link("changes.md", f"{folder}/changes.md"),
     ]
+    if DRAWINGS in files:
+        parts.append(link(DRAWINGS, f"{folder}/{DRAWINGS}") +
+                     " lists each drawing, its position and any connections, one JSON object per line.")
     return "\n\n".join(part for part in parts if part) + "\n", files

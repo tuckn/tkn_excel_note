@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import zipfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 from xml.etree import ElementTree as ET
 
@@ -16,6 +16,7 @@ from .cell_styles import (
     serial_text,
     uses_1904_dates,
 )
+from .export_drawings import LABELS, Drawings, read_drawings
 from .sheet_parts import (
     S,
     discussions,
@@ -27,7 +28,6 @@ from .sheet_parts import (
     table_parts,
 )
 
-OBJECT_LABELS = {"shape": "Shape", "group": "Shape group", "image": "Image", "chart": "Chart"}
 # Keys that records of a table use for themselves (see table_records).
 RECORD_KEYS = {"_table", "_sheet", "_range", "_columns", "_row", "_formulas"}
 # Struck through, and the RGB of an unusual text color (see StyleTable.font_marks).
@@ -49,6 +49,9 @@ class TextOptions:
     # Excel tables as TableBlock, with their cells left out of the cell lines.
     tables: bool = False
     overview_connectors: bool = False
+    # Only the exported note gets positions, connections and preserved whitespace.
+    structure: bool = False
+    drawing_records: bool = False
 
 
 @dataclass
@@ -82,6 +85,9 @@ class SheetText:
     highlighted: list[tuple[str, str]] = field(default_factory=list)  # on a yellow fill
     status: str = "complete"
     connectors: list[str] = field(default_factory=list)
+    has_merged_cells: bool = False
+    range_with_drawings: str | None = None
+    drawing_records: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _code(text: str) -> str:
@@ -278,26 +284,33 @@ def _drawing_lines(
     options: TextOptions | None = None,
     found: SheetText | None = None,
     source_values: list[str] | None = None,
+    drawings: Drawings | None = None,
 ) -> list[str]:
     """One line per drawing. With marks in `options`, the text of shapes shows them, and
     `found` gets the shapes that have any."""
     lines = []
     # Line breaks inside a paragraph of a shape are spaces, as without marks.
     plain = (
-        TextOptions(marks=True, all_colors=options.all_colors)
-        if options is not None and options.marks
+        TextOptions(marks=options.marks, all_colors=options.all_colors, structure=options.structure)
+        if options is not None and (options.marks or options.structure)
         else None
     )
     try:
         edges = found.connectors if found and options and options.overview_connectors else None
-        for item in sorted(drawing_items(archive, part, root, connectors=edges), key=_position):
+        items = drawings.items if drawings else drawing_items(archive, part, root, connectors=edges)
+        for item in sorted(items, key=_position):
             if source_values is not None:
                 source_values.append(item["text"])
-            label = OBJECT_LABELS.get(item["kind"], "Drawing")
-            where = f" at {item['cell']}" if item["cell"] else ""
+            label = LABELS.get(item["kind"], "Drawing")
+            position = item.get("area") or item["cell"]
+            where = f" at {position}" if position else ""
+            if not item["text"]:
+                count = item.get("count", 1)
+                lines.append(label + where + (f" ({count} images)" if count > 1 else ""))
+                continue
             text = _literal(item["text"], options, plain)
             if plain is not None and item.get("parts"):
-                lit = [is_yellow(fill) for _, fill in item["parts"]]
+                lit = [plain.marks and is_yellow(fill) for _, fill in item["parts"]]
                 pieces = [
                     marked_text(runs, plain, highlight=yellow)
                     for (runs, _), yellow in zip(item["parts"], lit, strict=True)
@@ -305,7 +318,7 @@ def _drawing_lines(
                 text = " / ".join(piece[0] for piece in pieces)
                 if options is not None and options.line_breaks:
                     # No line break is written into the text of a shape.
-                    text = _untagged(text.replace("<br", "&lt;br"), marked=True)
+                    text = _untagged(text.replace("<br", "&lt;br"), marked=plain.marks)
                 if found is not None:
                     for entries, marked in (
                         (found.struck, any(piece[1] for piece in pieces)),
@@ -315,16 +328,18 @@ def _drawing_lines(
                         if marked:
                             entries.append((label + where, text))
             lines.append(f"{label}{where}: {text}")
-    except (KeyError, ET.ParseError, ValueError):
+    except (LookupError, ET.ParseError, ValueError, RecursionError):
         pass
     try:
-        for item in legacy_shapes(archive, part, root):
+        for item in legacy_shapes(archive, part, root, preserve_spaces=drawings is not None):
             if source_values is not None:
                 source_values.append(item["text"])
             where = f" at {item['cell']}" if item["cell"] else ""
             lines.append(f"Legacy {item['kind']}{where}: {_literal(item['text'], options, plain)}")
-    except (KeyError, ET.ParseError, ValueError):
+    except (LookupError, ET.ParseError, ValueError, RecursionError):
         pass
+    if drawings:
+        lines.extend("Connector: " + _literal(edge, options, plain) for edge in drawings.connectors())
     return lines
 
 
@@ -500,12 +515,13 @@ def marked_text(
     *,
     record: bool = False,
     highlight: bool = False,
+    indent: int = 0,
 ) -> tuple[str, bool, bool]:
     """Join runs into one line with marks; also whether any text is struck or colored.
 
     Only red text counts as colored, unless the options ask for every color. With
     `highlight`, the text is on a yellow fill and the whole of it gets `==`.
-    White space collapses to one space, or to <br> where it holds a line break. Marks
+    Only structured exports keep the saved gaps and indent after each break. Marks
     hug the text they cover, so Markdown shows them, and close at each line break.
     With `record`, the text is a value for a data file: a line break is a line feed, and
     only text that looks like a mark is escaped. Otherwise a `#` that would start a tag
@@ -537,13 +553,20 @@ def marked_text(
             if tokens and tokens[-1][0] != "text":
                 # White space across two runs is one gap; a line break in it wins.
                 kind = "break" if "break" in (kind, tokens[-1][0]) else "space"
-                tokens.pop()
-            tokens.append((kind, "", (False, None)))
-    while tokens and tokens[0][0] != "text":
-        tokens.pop(0)
-    while tokens and tokens[-1][0] != "text":
+                previous = tokens.pop()[1]
+                if options.structure:
+                    piece = previous + piece
+            tokens.append((kind, piece, (False, None)))
+    if tokens and tokens[-1][0] != "text":
         tokens.pop()
-    output: list[str] = []
+    if not tokens:
+        return "", False, False
+    padding = "  " * indent
+    output: list[str] = [padding] if padding else []
+    if tokens[0][0] != "text":
+        leading = tokens.pop(0)[1]
+        if options.structure:
+            output.append(re.split(r"[\r\n]", leading)[-1])
     strike, color, lit = False, None, False
     after_text = False  # whether the last piece of the output is text of the workbook
 
@@ -608,7 +631,17 @@ def marked_text(
             close(both=True, line=kind == "break")
         elif following[1] != color:
             close(both=False)
-        output.append(("\n" if record else "<br>") if kind == "break" else " ")
+        if kind == "break":
+            output.append(("\n" if record else "<br>") + padding)
+            if options.structure:
+                output.append(re.split(r"[\r\n]", piece)[-1])
+        elif options.structure:
+            # A line break in a shape paragraph is still shown as a space.
+            if "\n" in piece or "\r" in piece:
+                piece = " " + re.split(r"[\r\n]", piece)[-1]
+            output.append(piece)
+        else:
+            output.append(" ")
         after_text = False
     close(both=True, line=True)
     used = [marks for kind, _, marks in tokens if kind == "text"]
@@ -706,9 +739,19 @@ def _sheet_blocks(
     *,
     date1904: bool,
     source_values: list[str] | None = None,
+    drawings: Drawings | None = None,
 ) -> SheetText:
     result = SheetText()
-    tables = table_parts(archive, path) if options.tables else []
+    merged = {}
+    if options.structure:
+        for merge in root.findall(f"{S}mergeCells/{S}mergeCell"):
+            area = merge.get("ref", "").replace("$", "")
+            if re.fullmatch(r"[A-Z]{1,3}[1-9]\d{0,6}:[A-Z]{1,3}[1-9]\d{0,6}", area):
+                merged[area.split(":")[0]] = area
+    try:
+        tables = table_parts(archive, path) if options.tables else []
+    except ET.ParseError:
+        tables = []  # The sheet relationship part also names drawings and comments.
     # Cells of each table by row and column.
     inside: list[dict[int, dict[int, _TableCell]]] = [{} for _ in tables]
     placed: list[tuple[int, int, str | TableBlock]] = []
@@ -724,15 +767,19 @@ def _sheet_blocks(
             else:
                 column += 1
                 reference = f"{_column_name(column)}{number}"
+            reference = merged.get(reference, reference)
             runs = cell_runs(cell, shared, styles, date1904=date1904)
             plain = normalize_space("".join(text for text, _ in runs))
             error = cell.get("t") == "e"
             lit = options.marks and is_yellow(styles.fill(_style_index(cell)))
+            indent = 0
+            if options.structure and cell.get("t") in {"s", "inlineStr", "str"}:
+                indent = styles.indent(_style_index(cell))
             if error:
                 value, strike, color = (_code(plain) if plain else ""), False, False
                 value = f"=={value}==" if lit and value else value
             else:
-                value, strike, color = marked_text(runs, options, highlight=lit)
+                value, strike, color = marked_text(runs, options, highlight=lit, indent=indent)
             # Spaces inside a formula can be text; only line breaks are folded for display.
             saved = cell.findtext(S + "f") or ""
             formula = saved.strip()
@@ -758,7 +805,9 @@ def _sheet_blocks(
                     and table["left"] <= column <= table["right"]
                 ):
                     # Records take the value as data, without what only Markdown needs.
-                    data = marked_text(runs, options, record=True, highlight=lit)[0]
+                    if options.structure and not error and table["headerRows"] and number == table["top"]:
+                        value = marked_text(runs, replace(options, structure=False), highlight=lit)[0]
+                    data = marked_text(runs, options, record=True, highlight=lit, indent=indent)[0]
                     if error:
                         data = f"=={plain}==" if lit and plain else plain
                     inside[index].setdefault(number, {})[column] = (
@@ -770,6 +819,8 @@ def _sheet_blocks(
                     )
                     break
             else:
+                if ":" in reference:
+                    result.has_merged_cells = True
                 entries.append(f"{reference}: {text}")
         if entries:
             placed.append((number, 1, " | ".join(entries)))
@@ -805,10 +856,13 @@ def _sheet_blocks(
         )
         if source_values is not None:
             source_values.extend([table["name"], *table["columns"]])
-        block = TableBlock(table["name"] or "Table", area, columns, headers, rows)
+        name = table["name"] or "Table"
+        if options.structure:
+            name = normalize_space(name) or "Table"
+        block = TableBlock(name, area, columns, headers, rows)
         placed.append((table["top"], 0, block))
     result.lines = [item for _, _, item in sorted(placed, key=lambda entry: entry[:2])]
-    result.drawings = _drawing_lines(archive, path, root, options, result, source_values)
+    result.drawings = _drawing_lines(archive, path, root, options, result, source_values, drawings)
     result.discussions = _discussion_lines(archive, path, options, source_values)
     return result
 
@@ -816,6 +870,7 @@ def _sheet_blocks(
 def read_sheet_blocks(
     archive: zipfile.ZipFile, sheets: list[dict[str, str]], options: TextOptions,
     *, source_values: list[str] | None = None,
+    content_ranges: dict[str, str | None] | None = None,
 ) -> dict[str, SheetText]:
     """Text of every sheet by name, without a length limit; see TextOptions.
 
@@ -831,17 +886,31 @@ def read_sheet_blocks(
     styles = StyleTable.read(archive)
     date1904 = uses_1904_dates(archive)
     result: dict[str, SheetText] = {}
+    hashes: dict[str, str] = {}
     for sheet in sheets:
         path = sheet.get("path") or sheet.get("part", "")
         name = sheet.get("name", path)
+        worksheet = path.startswith("xl/worksheets/")
+        result[name] = SheetText(status="unavailable")
+        if not worksheet and not options.drawing_records:
+            continue
         try:
-            if not path.startswith("xl/worksheets/"):
-                raise KeyError(path)
             root = ET.fromstring(archive.read(path))
         except (KeyError, ET.ParseError):
-            result[name] = SheetText(status="unavailable")
             continue
-        result[name] = _sheet_blocks(
-            archive, path, root, shared, styles, options, date1904=date1904, source_values=source_values
-        )
+        drawings = read_drawings(archive, path, root, styles) if options.structure else None
+        if worksheet:
+            result[name] = _sheet_blocks(
+                archive, path, root, shared, styles, options, date1904=date1904,
+                source_values=source_values, drawings=drawings,
+            )
+        if drawings:
+            result[name].range_with_drawings = drawings.area((content_ranges or {}).get(name), archive, root)
+            if options.drawing_records:
+                result[name].drawing_records = [
+                    item.record(archive, hashes) for item in drawings.objects
+                ]
+                if not worksheet:
+                    for record in result[name].drawing_records:
+                        record.pop("range", None)  # A chart sheet has no cells.
     return result

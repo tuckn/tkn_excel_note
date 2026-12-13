@@ -149,7 +149,7 @@ def test_overview_layout_and_cache(scenario, capsys, layout, tmp_path):
     code, result, log = run(capsys, book, "--layout", layout)
     assert code == 0, result
     note = read_note(book.with_suffix(".xlsx.md"))
-    assert note.frontmatter["schemaVersion"] == "2.2"
+    assert note.frontmatter["schemaVersion"] == "3.0"
     assert note.frontmatter["contextStatus"] == "not-generated"
     assert note.frontmatter["generationMethod"] == "overview"
     assert note.frontmatter["overviewPurpose"] == "Review revisions."
@@ -721,16 +721,16 @@ def test_actual_crop_and_successful_subset_are_cached(scenario, capsys, monkeypa
     assert len(requests) == 1 and len(renders) == (2 if fail_second else 1)
 
 
-def test_connectors_stay_in_overview_evidence_only(scenario, capsys):
+def test_connectors_keep_original_overview_evidence_and_use_locations_in_notes(scenario, capsys):
     book, requests, _, _ = scenario
     for options in ([], ["--regenerate", "--force"]):
         assert run(capsys, book, *options)[0] == 0
     assert requests[0] == requests[1]
     assert "Connector: Over limit? → Hold" in requests[0]["sheets"][0]["text"]
     target = book.with_suffix(".xlsx.md")
-    assert "Connector:" not in read_note(target).body
+    assert "Connector: Over limit? → [Shape]" in read_note(target).body
     assert run(capsys, book, "--force", mode="text")[0] == 0
-    assert "Connector:" not in read_note(target).body
+    assert "Connector: Over limit? → [Shape]" in read_note(target).body
 
 
 def test_connector_endpoints_and_arrow_direction():

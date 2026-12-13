@@ -79,7 +79,9 @@ def _anchor_cell(anchor: ET.Element) -> str | None:
     if start is None:
         return None
     try:
-        return cell_ref(int(start.findtext(X + "col", "")), int(start.findtext(X + "row", "")))
+        column = int(start.findtext(X + "col", ""))
+        row = int(start.findtext(X + "row", ""))
+        return cell_ref(column, row) if column >= 0 and row >= 0 else None
     except ValueError:
         return None
 
@@ -271,7 +273,7 @@ def _position(reference: str | None) -> tuple[int, int] | None:
 
 
 def legacy_shapes(
-    archive: zipfile.ZipFile, sheet_part: str, root: ET.Element
+    archive: zipfile.ZipFile, sheet_part: str, root: ET.Element, *, preserve_spaces: bool = False
 ) -> list[dict[str, Any]]:
     """Text boxes and form controls stored as VML; comment boxes are read from comments."""
     targets = dict(
@@ -293,7 +295,18 @@ def legacy_shapes(
             if kind == "Note":
                 continue
             box = shape.find(V + "textbox")
-            text = normalize_space(" ".join(box.itertext())) if box is not None else ""
+            if box is None:
+                continue
+            if preserve_spaces:
+                # Keep the existing separator between fragments only where needed.
+                fragments: list[str] = []
+                for fragment in box.itertext():
+                    if fragments and not fragments[-1][-1:].isspace() and not fragment[:1].isspace():
+                        fragments.append(" ")
+                    fragments.append(fragment)
+                text = " ".join(line.rstrip() for line in "".join(fragments).splitlines() if line.strip())
+            else:
+                text = normalize_space(" ".join(box.itertext()))
             if not text:
                 continue
             cell = None
@@ -334,7 +347,7 @@ def _solid_rgb(element: ET.Element | None) -> str | None:
             return None
         try:
             opacity = min(1.0, max(0.0, int(change.get("val", "")) / 100000))
-        except ValueError:
+        except (ValueError, OverflowError):
             return None
     if opacity == 1.0:
         return value
@@ -356,13 +369,18 @@ def _shape_paragraphs(
     return found
 
 
-def _paragraph_runs(paragraph: ET.Element) -> list[tuple[str, tuple[bool, str | None]]]:
+def _paragraph_runs(
+    paragraph: ET.Element, breaks: bool = False
+) -> list[tuple[str, tuple[bool, str | None]]]:
     """Text of a paragraph in runs: struck through, and the RGB of a text color.
 
     Only what a run saves on itself is read; black and inherited colors give None.
+    With `breaks`, a line break keeps the words around it apart.
     """
     runs: list[tuple[str, tuple[bool, str | None]]] = []
     for child in paragraph:
+        if breaks and child.tag == A + "br":
+            runs.append(("\n", (False, None)))
         text = "".join(node.text or "" for node in child.iter(A + "t"))
         properties = child.find(A + "rPr") if child.tag in {A + "r", A + "fld"} else None
         strike = properties is not None and properties.get("strike") in {
@@ -373,6 +391,67 @@ def _paragraph_runs(paragraph: ET.Element) -> list[tuple[str, tuple[bool, str | 
         if text:
             runs.append((text, (strike, None if color == "000000" else color)))
     return runs
+
+
+def shape_label(shape: ET.Element) -> str:
+    """Text of one shape on one line, for naming it."""
+    return normalize_space(
+        " ".join(
+            "".join(text for text, _ in _paragraph_runs(paragraph, breaks=True))
+            for paragraph in shape.iter(A + "p")
+        )
+    )
+
+
+def anchor_text(
+    anchor: ET.Element, cell: str | None, *, breaks: bool = False
+) -> dict[str, Any] | None:
+    parts = [
+        (runs, fill)
+        for runs, fill in (
+            (_paragraph_runs(paragraph, breaks), fill)
+            for paragraph, fill in _shape_paragraphs(anchor)
+        )
+        if normalize_space("".join(text for text, _ in runs))
+    ]
+    text = " / ".join(
+        normalize_space("".join(text for text, _ in runs)) for runs, _ in parts
+    )
+    if text:
+        kind = "group" if anchor.find(X + "grpSp") is not None else "shape"
+        return {"cell": cell, "kind": kind, "text": text, "parts": parts}
+    return None
+
+
+def picture_description(picture: ET.Element) -> str:
+    properties = picture.find(f"{X}nvPicPr/{X}cNvPr")
+    return normalize_space(
+        " ".join(
+            value
+            for value in (
+                properties.get("title", "") if properties is not None else "",
+                properties.get("descr", "") if properties is not None else "",
+            )
+            if value
+        )
+    )
+
+
+def connection(connector: ET.Element) -> tuple[str | None, str | None, str]:
+    props_path = f"{X}nvCxnSpPr/{X}cNvCxnSpPr/"
+    start = connector.find(props_path + A + "stCxn")
+    end = connector.find(props_path + A + "endCxn")
+    left = start.get("id") if start is not None else None
+    right = end.get("id") if end is not None else None
+    line_path = f"{X}spPr/{A}ln/"
+    head, tail = (connector.find(line_path + A + tag) for tag in ("headEnd", "tailEnd"))
+    at_start = head is not None and head.get("type", "none") != "none"
+    at_end = tail is not None and tail.get("type", "none") != "none"
+    # A line without arrowheads joins the shapes, in no direction.
+    arrow = "↔" if at_start and at_end else "→" if at_start or at_end else "—"
+    if at_start and not at_end:
+        left, right = right, left
+    return left, right, arrow
 
 
 def _connector_lines(root: ET.Element) -> list[str]:
@@ -386,22 +465,10 @@ def _connector_lines(root: ET.Element) -> list[str]:
 
     lines = []
     for connector in root.iter(X + "cxnSp"):
-        props_path = f"{X}nvCxnSpPr/{X}cNvCxnSpPr/"
-        start = connector.find(props_path + A + "stCxn")
-        end = connector.find(props_path + A + "endCxn")
-        if start is None or end is None:
-            continue
-        left, right = names.get(start.get("id")), names.get(end.get("id"))
+        start_id, end_id, arrow = connection(connector)
+        left, right = names.get(start_id), names.get(end_id)
         if not left or not right:
             continue
-        line_path = f"{X}spPr/{A}ln/"
-        head, tail = (connector.find(line_path + A + tag) for tag in ("headEnd", "tailEnd"))
-        at_start = head is not None and head.get("type", "none") != "none"
-        at_end = tail is not None and tail.get("type", "none") != "none"
-        # A line without arrowheads joins the shapes, in no direction.
-        arrow = "↔" if at_start and at_end else "→" if at_start or at_end else "—"
-        if at_start and not at_end:
-            left, right = right, left
         lines.append(f"Connector: {left} {arrow} {right}")
     return lines
 
@@ -435,32 +502,11 @@ def drawing_items(
             if anchor.tag not in ANCHORS:
                 continue
             cell = _anchor_cell(anchor)
-            parts = [
-                (runs, fill)
-                for runs, fill in (
-                    (_paragraph_runs(paragraph), fill)
-                    for paragraph, fill in _shape_paragraphs(anchor)
-                )
-                if normalize_space("".join(text for text, _ in runs))
-            ]
-            text = " / ".join(
-                normalize_space("".join(text for text, _ in runs)) for runs, _ in parts
-            )
-            if text:
-                kind = "group" if anchor.find(X + "grpSp") is not None else "shape"
-                result.append({"cell": cell, "kind": kind, "text": text, "parts": parts})
+            item = anchor_text(anchor, cell)
+            if item:
+                result.append(item)
             for picture in anchor.iter(X + "pic"):
-                properties = picture.find(f"{X}nvPicPr/{X}cNvPr")
-                description = normalize_space(
-                    " ".join(
-                        value
-                        for value in (
-                            properties.get("title", "") if properties is not None else "",
-                            properties.get("descr", "") if properties is not None else "",
-                        )
-                        if value
-                    )
-                )
+                description = picture_description(picture)
                 if description:
                     result.append({"cell": cell, "kind": "image", "text": description})
             for chart in anchor.iter(C + "chart"):

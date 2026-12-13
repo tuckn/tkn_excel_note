@@ -56,7 +56,7 @@ from .sheet_layout import arrange_sheets, managed
 EXTENSIONS = {".xlsx", ".xlsm"}
 # Files export writes into the folder of a split note, besides images and the manifest.
 MANIFEST_GENERATOR = "tkn-excel-note export"
-GENERATED_FILE = re.compile(r"sheets/[^/\\]+\.md|tables/[^/\\]+\.jsonl|changes\.md")
+GENERATED_FILE = re.compile(r"sheets/[^/\\]+\.md|tables/[^/\\]+\.jsonl|changes\.md|drawings\.jsonl")
 
 
 # The note while its descriptions are generated, in a temporary folder. Its name is short:
@@ -297,6 +297,7 @@ class _Rendered:
     texts: dict[str, SheetText]
     plan: SplitPlan | None  # files of the folder, when the note is split
     all_colors: bool = False  # every text color is marked, not only red
+    overview_texts: dict[str, SheetText] = field(default_factory=dict)
     source_text: str = ""  # unabridged, normalized workbook text for overview citations
 
 
@@ -313,12 +314,21 @@ def _render_note(
     sheets = sheet_list(data)
     source_values: list[str] | None = [] if overview else None
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        options = TextOptions(marks=marks, all_colors=all_colors, line_breaks=True, tables=True)
+        # The evidence and the citation corpus must stay byte-for-byte compatible with
+        # saved overviews. Do not reconstruct either from the presentation text.
+        overview_texts = {}
+        if overview:
+            overview_texts = read_sheet_blocks(
+                archive, sheets, replace(options, overview_connectors=True),
+                source_values=source_values,
+            )
         texts = read_sheet_blocks(
-            archive,
-            sheets,
-            TextOptions(marks=marks, all_colors=all_colors, line_breaks=True, tables=True,
-                        overview_connectors=overview),
-            source_values=source_values,
+            archive, sheets, replace(options, structure=True, drawing_records=split),
+            content_ranges={
+                sheet["name"]: info.sheet_inventory[sheet["id"]].content_range
+                for sheet in sheets if sheet["id"] in info.sheet_inventory
+            },
         )
     plan = plan_split(sheets, texts) if split else None
     worksheet_names = [
@@ -326,7 +336,7 @@ def _render_note(
     ]
     frontmatter: dict[str, Any] = {
         "type": "ExcelExport",
-        "schemaVersion": "2.2",
+        "schemaVersion": "3.0",
         "title": info.core.get("title") or info.path.stem,
         "subject": info.core.get("subject", ""),
         "author": info.core.get("creator", ""),
@@ -357,7 +367,7 @@ def _render_note(
         "<!-- excel-catalog:begin workbook-map -->",
         "## Workbook Map",
         "",
-        _render_map(info),
+        _render_map(info, drawing_ranges={name: t.range_with_drawings for name, t in texts.items()}),
         "<!-- excel-catalog:end workbook-map -->",
         "",
     ]
@@ -377,7 +387,7 @@ def _render_note(
     )
     text = "---\n" + header + "---\n\n" + arrange_sheets("\n".join(lines), sheets)
     corpus = "\n".join(normalized(value) for value in source_values if value) if source_values else ""
-    return _Rendered(text, sheets, texts, plan, all_colors, corpus)
+    return _Rendered(text, sheets, texts, plan, all_colors, overview_texts, corpus)
 
 
 def _split_folder(target: Path) -> Path:
@@ -1166,7 +1176,7 @@ def run_export(
                     info,
                     data,
                     rendered.sheets,
-                    rendered.texts,
+                    rendered.overview_texts,
                     rendered.source_text,
                     cache,
                     dry_run,

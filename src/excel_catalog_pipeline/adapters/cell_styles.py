@@ -350,7 +350,9 @@ class StyleTable:
         self.borders = _children(root, "borders")
         self.cell_xfs = _children(root, "cellXfs")
         self.style_xfs = _children(root, "cellStyleXfs")
+        self.cell_styles = _children(root, "cellStyles")
         self.dxfs = _children(root, "dxfs")
+        self.theme = theme
         colors = root.find(S + "colors") if root is not None else None
         indexed = colors.find(S + "indexedColors") if colors is not None else None
         table_styles = root.find(S + "tableStyles") if root is not None else None
@@ -407,6 +409,56 @@ class StyleTable:
             font = self._item(self.fonts, xf.get("fontId")) if xf is not None else None
             self._marks[index] = self.font_marks(font)
         return self._marks[index]
+
+    def normal_font(self) -> tuple[str, str]:
+        """Name and size of the font that column widths are measured in.
+
+        It is the font of Normal, built-in style zero. For a font that follows the theme,
+        Excel in Japanese shows the theme's East Asian font, whatever name is saved.
+        """
+        normal = next((s for s in self.cell_styles if s.get("builtinId") == "0"), None)
+        xf = self._item(self.style_xfs, normal.get("xfId") if normal is not None else "0")
+        font = self._item(self.fonts, xf.get("fontId")) if xf is not None else None
+        if font is None:
+            font = self._item(self.fonts, "0")
+        if font is None:
+            return "", "11"
+        saved = {
+            tag: item.get("val", "")
+            for tag in ("name", "sz", "scheme")
+            if (item := font.find(S + tag)) is not None
+        }
+        name = saved.get("name", "")
+        if self.theme is not None and saved.get("scheme") in {"major", "minor"}:
+            fonts = self.theme.find(
+                f"{A}themeElements/{A}fontScheme/{A}{saved['scheme']}Font"
+            )
+            if fonts is not None:
+                east_asian = fonts.find(A + "ea")
+                japanese = next((f for f in fonts if f.get("script") == "Jpan"), None)
+                name = next(
+                    (
+                        face
+                        for item in (east_asian, japanese)
+                        if item is not None and (face := item.get("typeface"))
+                    ),
+                    name,
+                )
+        return name, saved.get("sz", "11")
+
+    def indent(self, index: int) -> int:
+        """Left indent in levels. Excel accepts at most 250."""
+        xf = self._xf(index)
+        if xf is None:
+            return 0
+        alignment = xf.find(S + "alignment")
+        if alignment is None or xf.get("applyAlignment") in {"0", "false"}:
+            parent = self._item(self.style_xfs, xf.get("xfId"))
+            alignment = parent.find(S + "alignment") if parent is not None else None
+        if alignment is None or alignment.get("horizontal") == "right":
+            return 0
+        raw = alignment.get("indent", "")
+        return int(raw) if re.fullmatch(r"[0-9]{1,3}", raw) and int(raw) <= 250 else 0
 
     def fill(self, index: int) -> str | None:
         """RGB of the solid fill of a cell style; None without one.
