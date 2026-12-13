@@ -333,7 +333,7 @@ Excel 4.0 マクロシートと、UTF-8 以外で保存された XML を含む�
 Excel は、PDF に出力するたびに「Publishing...」のような進捗ウィンドウを表示します。
 文言は Excel の表示言語によって異なります。
 このウィンドウは、Excel を非表示にして警告を止めていても表示されます。
-そのため、このツールは、画面に映らない専用のデスクトップ（Windows のデスクトップ `tkn-excel-note`）で Excel を起動します。
+そのため、このツールは、画面に映らない専用のデスクトップ（Windows のデスクトップ `tkn-excel-note-<プロセスの ID>`）で Excel を起動します。
 起動した Excel のウィンドウと進捗ウィンドウはこのデスクトップに表示され、画面には表示されません。
 画像は、画面のデスクトップで起動した場合と同じです。
 
@@ -349,8 +349,27 @@ PDF への出力は、シートを分割した範囲ごとに1回です。範囲
 `pull` では先に成功したシートの説明が残り、同じコマンドを再実行すると続きから処理します（「[失敗したとき](#失敗したとき)」）。
 `--cover sheet` では、cover を更新せずに警告を表示します。
 
-専用のデスクトップの Excel が入力を待つ画面を出した場合、その画面は見えず、閉じることもできません。
-シートの画像化は、`generation.limits.max_render_seconds` を超えると、その Excel を終了して失敗として扱います。
+### Excel が確認の画面を出して止まったとき
+
+Excel は、起動したときに、プライバシーの通知などの確認の画面を出すことがあります。
+答えるまで、Excel はほかのプログラムからの操作を受け付けません。
+専用のデスクトップに出た画面は見えないため、このツールは、画面の題をエラーに出し、起動した Excel を終了します。
+
+```text
+Excel is waiting for an answer to "Microsoft respects your privacy" in a window that may be off screen. Start Excel yourself, answer it, and run this again. Stopped the Excel instance started for it.
+```
+
+Excel を自分で起動し、出てきた画面に答えてから、同じコマンドをもう一度実行してください。
+このツールは、確認の画面に代わりに答えません。
+
+| 実行したこと | 結果 |
+| --- | --- |
+| `pull --context`・`export --mode full` | そのブックの説明の生成を、エラーで止めます。 |
+| `export --mode overview` | 警告を出し、画像を使わずに文字だけで概要を作ります。 |
+| `--cover sheet` | 警告を出し、前の cover を残します。 |
+
+操作を断られずに応答だけが止まった場合は、`generation.limits.max_render_seconds` を超えたところで Excel を終了します。
+そのとき Excel が画面を出していれば、その題も `message` に出します。
 `--cover sheet` の画像化には、時間の上限がありません。
 
 ## 画像と記録の保存先

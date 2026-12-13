@@ -5,7 +5,8 @@ process has gone, and nothing in the same process can interrupt it. Rendering
 therefore runs in a spawned child process. When the limit passes, the parent
 terminates the child and the Excel instance that child started. That Excel is
 identified by the process ID of its window and the process creation time, so no
-other Excel, such as the one the user is working in, is ever stopped.
+other Excel, such as the one the user is working in, is ever stopped. An Excel that
+refuses to name its window is found on the desktop that only the child uses.
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 from .context_source import ContextError, SheetSkipError
+from .excel_windows import hidden_desktop_name, open_titles, quoted, windows_on
 
 T = TypeVar("T")
 
@@ -54,9 +56,19 @@ class RenderTimeoutError(SheetSkipError):
 
 
 class _TimedOut(Exception):
-    def __init__(self, excel: str) -> None:
+    def __init__(self, excel: str, titles: list[str] | None = None) -> None:
         super().__init__(excel)
         self.excel = excel
+        self.titles = titles or []
+
+    def outcome(self) -> str:
+        ended = excel_outcome(self.excel)
+        if not self.titles:
+            return ended
+        return (
+            f"Excel was showing {quoted(self.titles)} in a window that may be off screen. "
+            f"If that waits for an answer, start Excel yourself and answer it. {ended}"
+        )
 
 
 def run_with_time_limit(function: Callable[..., T], args: tuple[Any, ...], seconds: float) -> T:
@@ -76,12 +88,12 @@ def run_with_time_limit(function: Callable[..., T], args: tuple[Any, ...], secon
         if _timeouts_in_a_row > 1:
             raise ContextError(
                 f"Rendering timed out twice in a row ({LIMIT_KEY}={seconds:g}); Excel may not be "
-                f"responding, so this workbook stops. {_excel_outcome(exc.excel)} "
+                f"responding, so this workbook stops. {exc.outcome()} "
                 "No AI was called for this sheet."
             ) from None
         raise RenderTimeoutError(
             f"Rendering did not finish within {LIMIT_KEY} ({seconds:g} seconds). "
-            f"{_excel_outcome(exc.excel)} No AI was called; the next run renders this sheet again."
+            f"{exc.outcome()} No AI was called; the next run renders this sheet again."
         ) from None
     _timeouts_in_a_row = 0
     if not returned:
@@ -90,40 +102,103 @@ def run_with_time_limit(function: Callable[..., T], args: tuple[Any, ...], secon
     return result
 
 
-def excel_started(app: Any) -> None:
-    """Tell the parent which Excel process `app` runs in, when inside a rendering child.
+def excel_started(app: Any, earlier: frozenset[int] = frozenset()) -> ExcelProcess | None:
+    """Open the Excel process `app` runs in, and tell the parent of a rendering child.
 
-    If this fails, rendering goes on; a timeout then cannot stop this Excel and says so.
+    An Excel that already waits for an answer does not give its window; it is then the
+    one on the hidden desktop that was not among the `earlier` processes there. If this
+    fails, rendering goes on; what cannot be stopped later is reported then.
     """
-    if _announce is None:
-        return
     try:
         hwnd = int(app.Hwnd)
         pid = _window_process(hwnd)
     except Exception:
-        return
+        return report_found(find_excel(hidden_desktop_name(), earlier))
 
     def still_this_excel() -> bool:
         # Excel answering after its PID was pinned proves the PID was still this Excel.
         return int(app.Hwnd) == hwnd and _window_process(hwnd) == pid
 
-    _report_process(pid, still_this_excel)
+    created = _report_process(pid, still_this_excel)
+    if created is None:
+        return None
+    try:
+        return _open_excel(pid, created)
+    except Exception:
+        return None
 
 
-def _report_process(pid: int, still_same: Callable[[], bool]) -> None:
+def _report_process(pid: int, still_same: Callable[[], bool]) -> int | None:
     """Send the PID with its creation time, read while a handle keeps the PID in use."""
     try:
         created = _creation_time(pid, still_same)
     except Exception:
-        return
-    if _announce is not None and pid and created is not None:
+        return None
+    if not pid or created is None:
+        return None
+    if _announce is not None:
         _announce(pid, created)
+    return created
 
 
-def _excel_outcome(excel: str) -> str:
+def report_found(excel: ExcelProcess | None) -> ExcelProcess | None:
+    """Tell the parent of a rendering child about an Excel found on the hidden desktop."""
+    if excel is not None and _announce is not None:
+        created = _handle_creation_time(excel.handle)
+        if created is not None:
+            _announce(excel.pid, created)
+    return excel
+
+
+def processes_on(desktop: str) -> frozenset[int]:
+    return frozenset(window.process for window in windows_on(desktop))
+
+
+def find_excel(
+    desktop: str, earlier: frozenset[int] = frozenset(), *, since: int = 0
+) -> ExcelProcess | None:
+    """The Excel with windows on a desktop only one rendering process uses.
+
+    None when there is none or more than one that was not there `earlier` and was
+    created at or after `since`, a process creation time.
+    """
+    found: list[ExcelProcess] = []
+    try:
+        for pid in processes_on(desktop) - earlier:
+            excel = _open_image(pid)
+            if excel is None:
+                continue
+            found.append(excel)
+            created = _handle_creation_time(excel.handle)
+            # Its windows are still there while the handle keeps the PID in use.
+            if created is None or created < since or pid not in processes_on(desktop):
+                found.remove(excel)
+                excel.close()
+    except (AttributeError, OSError):
+        pass
+    if len(found) == 1:
+        return found[0]
+    for excel in found:
+        excel.close()
+    return None
+
+
+def leave_excel(excel: ExcelProcess) -> None:
+    """Let an Excel that accepted Quit exit, and stop it if it lingers.
+
+    In a rendering child the parent does this, as it knows the same process.
+    """
+    if _announce is not None:
+        excel.close()
+        return
+    _end_later(excel, EXIT_GRACE_SECONDS)
+
+
+def excel_outcome(excel: str) -> str:
     return {
         "stopped": "Stopped the Excel instance started for it.",
         "exited": "Its Excel instance had already exited.",
+        "running": "Its Excel instance did not stop and may still be running.",
     }.get(excel, "Its Excel instance could not be identified and may still be running.")
 
 
@@ -151,7 +226,8 @@ def _supervise(request: Path, args: tuple[Any, ...], deadline: float) -> tuple[b
     child = context.Process(
         target=_child_main, args=(sender, str(request)), name="excel-render", daemon=True
     )
-    excel: _ExcelProcess | None = None
+    excel: ExcelProcess | None = None
+    titles: list[str] = []
     # Wait for a child that answered to close by itself; stop any other at once.
     grace = 0.0
     try:
@@ -160,6 +236,10 @@ def _supervise(request: Path, args: tuple[Any, ...], deadline: float) -> tuple[b
         while True:
             message = _receive(receiver, deadline)
             if message is None:
+                if excel is None:
+                    excel = _child_excel(child)
+                if excel is not None:
+                    titles = open_titles(excel.pid, hidden_desktop_name(child.pid))
                 break
             if message is _ENDED:
                 raise ContextError(
@@ -181,8 +261,22 @@ def _supervise(request: Path, args: tuple[Any, ...], deadline: float) -> tuple[b
     finally:
         sender.close()
         receiver.close()
-        outcome = _stop(child, excel, grace=grace)
-    raise _TimedOut(outcome)
+        outcome = _stop(child, excel or _child_excel(child), grace=grace)
+    raise _TimedOut(outcome, titles)
+
+
+def _child_excel(child: BaseProcess) -> ExcelProcess | None:
+    """The Excel of a child that could not say which one it started."""
+    if child.pid is None:
+        return None
+    try:
+        started = _creation_time(child.pid)
+    except (AttributeError, OSError):
+        return None
+    if started is None:
+        return None
+    # An earlier child with the same, reused PID may have left its Excel on that desktop.
+    return find_excel(hidden_desktop_name(child.pid), since=started)
 
 
 def _receive(receiver: Any, deadline: float) -> Any:
@@ -203,12 +297,12 @@ def _exit_code(child: BaseProcess) -> int | None:
     return child.exitcode
 
 
-def _stop(child: BaseProcess, excel: _ExcelProcess | None, *, grace: float) -> str:
+def _stop(child: BaseProcess, excel: ExcelProcess | None, *, grace: float) -> str:
     """End the child and its Excel, allowing `grace` seconds to exit by themselves.
 
     Without grace both are terminated before this returns. Returns how that Excel
-    ended: stopped, exited, closing (left to a background thread), or unknown when
-    it was never identified.
+    ended: stopped, exited, running (it did not stop), closing (left to a background
+    thread), or unknown when it was never identified.
     """
     if child.pid is not None:
         child.join(grace)
@@ -219,19 +313,23 @@ def _stop(child: BaseProcess, excel: _ExcelProcess | None, *, grace: float) -> s
         return "unknown"
     if grace > 0:
         # Excel takes a few seconds to exit after Quit; let that overlap the AI call.
-        # Not a daemon, so a CLI that finishes first still stops an Excel that lingers.
-        threading.Thread(target=_end_excel, args=(excel, grace), name="excel-exit").start()
+        _end_later(excel, grace)
         return "closing"
-    return _end_excel(excel, 0.0)
+    return end_excel(excel)
 
 
-def _end_excel(excel: _ExcelProcess, grace: float) -> str:
+def _end_later(excel: ExcelProcess, grace: float) -> None:
+    # Not a daemon, so a CLI that finishes first still stops an Excel that lingers.
+    threading.Thread(target=end_excel, args=(excel, grace), name="excel-exit").start()
+
+
+def end_excel(excel: ExcelProcess, grace: float = 0.0) -> str:
+    """Stop an Excel that is still running after `grace` seconds, and close its handle."""
     try:
         if excel.wait(grace):
             return "exited"
         excel.terminate()
-        excel.wait(TERMINATE_WAIT_SECONDS)
-        return "stopped"
+        return "stopped" if excel.wait(TERMINATE_WAIT_SECONDS) else "running"
     finally:
         excel.close()
 
@@ -272,11 +370,12 @@ def _transportable(exc: BaseException) -> BaseException:
     return exc
 
 
-class _ExcelProcess:
-    """An open handle to the Excel a child started; while open, its PID cannot be reused."""
+class ExcelProcess:
+    """An open handle to an Excel started here; while open, its PID cannot be reused."""
 
-    def __init__(self, handle: int) -> None:
+    def __init__(self, handle: int, pid: int) -> None:
         self.handle = handle
+        self.pid = pid
 
     def wait(self, seconds: float) -> bool:
         milliseconds = max(0, min(int(seconds * 1000), 0x7FFFFFFF))
@@ -289,8 +388,16 @@ class _ExcelProcess:
         _kernel32().CloseHandle(self.handle)
 
 
-def _open_excel(pid: int, created: int) -> _ExcelProcess | None:
+def _open_excel(pid: int, created: int) -> ExcelProcess | None:
     """Open the reported process only if it is still that Excel instance."""
+    excel = _open_image(pid)
+    if excel is not None and _handle_creation_time(excel.handle) != created:
+        excel.close()
+        return None
+    return excel
+
+
+def _open_image(pid: int) -> ExcelProcess | None:
     if os.name != "nt":
         return None
     kernel32 = _kernel32()
@@ -299,10 +406,10 @@ def _open_excel(pid: int, created: int) -> _ExcelProcess | None:
     )
     if not handle:
         return None
-    if _handle_creation_time(handle) != created or _image_name(handle) != EXCEL_IMAGE:
+    if _image_name(handle) != EXCEL_IMAGE:
         kernel32.CloseHandle(handle)
         return None
-    return _ExcelProcess(handle)
+    return ExcelProcess(handle, pid)
 
 
 def _creation_time(pid: int, still_same: Callable[[], bool] | None = None) -> int | None:

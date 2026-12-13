@@ -16,6 +16,7 @@ import pytest
 
 from excel_catalog_pipeline import excel_render, overview_render
 from excel_catalog_pipeline.cover_render import render_cover
+from excel_catalog_pipeline.excel_windows import hidden_desktop_name
 from tests.helpers import create_workbook
 
 ORIGINAL = 0x100
@@ -67,7 +68,7 @@ def test_thread_moves_to_the_hidden_desktop_and_back(desktop) -> None:
     with excel_render._hidden_desktop():
         assert api.calls == [
             ("get", 7),
-            ("create", excel_render.HIDDEN_DESKTOP, excel_render.HIDDEN_DESKTOP_ACCESS),
+            ("create", hidden_desktop_name(), excel_render.HIDDEN_DESKTOP_ACCESS),
             ("set", HIDDEN),
         ]
     assert api.calls[3:] == [("set", ORIGINAL), ("close", HIDDEN)]

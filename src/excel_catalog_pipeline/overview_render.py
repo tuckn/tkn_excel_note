@@ -9,7 +9,14 @@ from pathlib import Path
 from typing import Any
 
 from .context_source import ContextError, rendering_snapshot
-from .excel_render import covering_range, drawn_bounds, fitted_page, workbook_snapshot
+from .excel_render import (
+    ExcelRefusedError,
+    covering_range,
+    drawn_bounds,
+    fitted_page,
+    keeps_refusing,
+    workbook_snapshot,
+)
 from .models import ContextConfig
 from .render_process import run_with_time_limit
 
@@ -160,11 +167,15 @@ def _render_workbook(
     snapshot.write_bytes(rendering_snapshot(data, unprotect_sheets=True))
     result = RenderedOverviews()
     with workbook_snapshot(snapshot) as workbook:
+        app = getattr(workbook, "Application", None)
         for index, (name, address) in enumerate(sheets, 1):
             pdf = directory / f"{index:03d}.pdf"
             try:
                 partial = _render_sheet(workbook.Worksheets(name), address, pdf, pdfium, dpi)
             except Exception as exc:
+                if keeps_refusing(app):
+                    # Excel shows a question; every further sheet would fail the same way.
+                    raise ExcelRefusedError(str(exc)) from exc
                 result.warnings[name] = str(exc)
                 continue
             if partial is None:

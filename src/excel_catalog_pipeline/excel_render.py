@@ -9,19 +9,38 @@ import logging
 import math
 import os
 import sys
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 from .context_source import ContextError
-from .render_process import excel_started
+from .excel_windows import hidden_desktop_name, open_titles, quoted
+from .render_process import (
+    ExcelProcess,
+    end_excel,
+    excel_outcome,
+    excel_started,
+    find_excel,
+    leave_excel,
+    processes_on,
+    report_found,
+)
 
-# Excel shows a "Publishing..." progress window during each PDF export even when it is
-# hidden. Started from a thread on this desktop, Excel and that window stay off screen.
-HIDDEN_DESKTOP = "tkn-excel-note"
+# Excel refuses calls from other programs while it shows a question: RPC_E_CALL_REJECTED,
+# RPC_E_SERVERCALL_RETRYLATER and RPC_E_SERVERCALL_REJECTED.
+REFUSALS = {0x80010001, 0x8001010A, 0x8001010B}
+# An Excel that is only busy answers again within this time.
+REFUSAL_WAIT_SECONDS = 5.0
+REFUSAL_POLL_SECONDS = 0.25
+
 # Read, enumerate, create windows, menus and hooks, write; not DESKTOP_SWITCHDESKTOP.
 HIDDEN_DESKTOP_ACCESS = 0x00CF
+
+
+class ExcelRefusedError(Exception):
+    """Raised inside a session once keeps_refusing() has found that Excel refuses calls."""
 
 
 @functools.cache
@@ -55,6 +74,9 @@ def _desktop_api() -> tuple[Any, Any]:
 def _hidden_desktop() -> Iterator[None]:
     """Move this thread to the hidden desktop while it starts and drives Excel.
 
+    Excel shows a "Publishing..." progress window during each PDF export even when it
+    is hidden itself; on this desktop both stay off screen.
+
     COM starts Excel on the desktop of the thread that creates it. A thread that
     already owns windows cannot move; Excel then starts as before and its progress
     window may appear.
@@ -68,7 +90,8 @@ def _hidden_desktop() -> Iterator[None]:
         yield
         return
     original = user32.GetThreadDesktop(kernel32.GetCurrentThreadId())
-    desktop = user32.CreateDesktopW(HIDDEN_DESKTOP, None, None, 0, HIDDEN_DESKTOP_ACCESS, None)
+    name = hidden_desktop_name()
+    desktop = user32.CreateDesktopW(name, None, None, 0, HIDDEN_DESKTOP_ACCESS, None)
     if not desktop:
         _not_hidden("create the hidden desktop", ctypes.get_last_error())
         yield
@@ -120,12 +143,14 @@ def _excel_session(snapshot: Path) -> Iterator[Any]:
         raise ContextError(
             "Rendering dependencies are missing; reinstall with uv tool install . --reinstall"
         ) from exc
-    app = workbook = None
+    app = workbook = excel = None
+    failed = True
+    earlier = processes_on(hidden_desktop_name())
     pythoncom.CoInitialize()
     try:
         app = client.DispatchEx("Excel.Application")
-        # Lets a rendering time limit stop this instance, and only this one.
-        excel_started(app)
+        # Lets this instance, and only this one, be stopped when it does not quit.
+        excel = excel_started(app, earlier)
         app.Visible = False
         app.DisplayAlerts = False
         app.EnableEvents = False
@@ -143,16 +168,94 @@ def _excel_session(snapshot: Path) -> Iterator[Any]:
         )
         app.Calculation = -4135
         yield workbook
+        failed = False
+    except ContextError:
+        raise
+    except Exception as exc:
+        excel = excel or report_found(find_excel(hidden_desktop_name(), earlier))
+        # The error does not tell: setting a property that Excel refuses raises
+        # AttributeError, and a short refusal only means that Excel was busy. Nor does a
+        # window alone, as Excel also shows its progress in one.
+        refused = isinstance(exc, ExcelRefusedError) or (app is not None and keeps_refusing(app))
+        titles = [] if excel is None else open_titles(excel.pid, hidden_desktop_name())
+        # Without `app`, Excel did not start far enough to be asked.
+        if not refused and not (app is None and titles):
+            raise
+        outcome = "unknown" if excel is None else end_excel(excel)
+        app = workbook = excel = None
+        raise _waiting_error(titles, outcome) from exc
     finally:
         try:
-            if workbook is not None:
-                workbook.Close(SaveChanges=False)
+            _quit(app, workbook, excel, failed=failed)
         finally:
-            try:
-                if app is not None:
-                    app.Quit()
-            finally:
-                pythoncom.CoUninitialize()
+            pythoncom.CoUninitialize()
+
+
+def refuses_calls(app: Any) -> bool:
+    """Whether Excel turns calls away, as it does while it shows a question."""
+    try:
+        # Any call will do. Asked directly, as pywin32 can turn the refusal of a property
+        # it has not read before into an AttributeError.
+        if hasattr(app, "_oleobj_"):
+            app._oleobj_.GetIDsOfNames(0, "Hwnd")
+        else:
+            app.Hwnd  # noqa: B018
+    except Exception as exc:
+        return (getattr(exc, "hresult", None) or 0) & 0xFFFFFFFF in REFUSALS
+    return False
+
+
+def keeps_refusing(app: Any) -> bool:
+    """Whether Excel still refuses calls after the time one that is only busy needs."""
+    deadline = time.monotonic() + REFUSAL_WAIT_SECONDS
+    while refuses_calls(app):
+        if time.monotonic() >= deadline:
+            return True
+        time.sleep(REFUSAL_POLL_SECONDS)
+    return False
+
+
+def _waiting_error(titles: list[str], outcome: str) -> ContextError:
+    if titles:
+        return ContextError(
+            f"Excel is waiting for an answer to {quoted(titles)} in a window that may be off screen. "
+            f"Start Excel yourself, answer it, and run this again. {excel_outcome(outcome)}"
+        )
+    return ContextError(
+        "Excel does not accept calls from this tool, and shows no window that tells why. "
+        "Start Excel yourself, check whether it asks something, and run this again. "
+        f"{excel_outcome(outcome)}"
+    )
+
+
+def _quit(app: Any, workbook: Any, excel: ExcelProcess | None, *, failed: bool) -> None:
+    """Close the disposable workbook and its Excel; stop an Excel that does not quit.
+
+    After a failed render its error matters more than one from closing, which is logged.
+    """
+    error: Exception | None = None
+    try:
+        if workbook is not None:
+            workbook.Close(SaveChanges=False)
+    except Exception as exc:
+        error = exc
+    accepted = False
+    try:
+        if app is not None:
+            app.Quit()
+            accepted = True
+    except Exception as exc:
+        error = exc
+    if excel is not None:
+        if accepted:
+            leave_excel(excel)
+        elif end_excel(excel) != "running":
+            error = None
+    if error is None:
+        return
+    if not failed:
+        raise error
+    logging.getLogger(__name__).warning("Could not close Excel after the error: %s", error)
 
 
 def _rotation(shape: Any) -> float:
