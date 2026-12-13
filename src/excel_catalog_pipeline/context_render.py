@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .context_source import ContextError, ImageLimitError, SheetSkipError
-from .excel_render import fitted_page, worksheet_snapshot
+from .excel_render import covering_range, drawn_bounds, fitted_page, worksheet_snapshot
 from .models import ContextConfig
 from .render_process import run_with_time_limit
 
@@ -133,21 +133,7 @@ def _box(item: Any) -> Box:
 
 
 def _address(ws: Any, box: Box) -> str:
-    def index_at(position: float, *, rows: bool) -> int:
-        low, high = 1, 1048576 if rows else 16384
-        while low < high:
-            mid = (low + high + 1) // 2
-            cell = ws.Cells.Item(mid, 1) if rows else ws.Cells.Item(1, mid)
-            value = float(cell.Top if rows else cell.Left)
-            if value <= position:
-                low = mid
-            else:
-                high = mid - 1
-        return low
-
-    first = ws.Cells.Item(index_at(box.top, rows=True), index_at(box.left, rows=False))
-    last = ws.Cells.Item(index_at(box.bottom, rows=True), index_at(box.right, rows=False))
-    return str(ws.Range(first, last).Address)
+    return str(covering_range(ws, box.left, box.top, box.right, box.bottom).Address)
 
 
 def _overflow_bounds(ws: Any, area: Any, text: str, box: Box) -> Box:
@@ -243,7 +229,7 @@ def _render_in_excel(
             shape = ws.Shapes.Item(index)
             if not shape.Visible:
                 continue
-            box = _box(shape)
+            box = Box(*drawn_bounds(shape))
             # Lines can have zero width/height; keep a small inclusive footprint.
             box = Box(box.left, box.top, max(box.left + 1, box.right), max(box.top + 1, box.bottom))
             boxes.append(box)

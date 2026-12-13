@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from .context_source import ContextError, rendering_snapshot
-from .excel_render import fitted_page, workbook_snapshot
+from .excel_render import covering_range, drawn_bounds, fitted_page, workbook_snapshot
 from .models import ContextConfig
 from .render_process import run_with_time_limit
 
@@ -55,25 +55,22 @@ def _print_area(ws: Any, address: str | None) -> Any:
         extent = ws.Range(ws.Cells.Item(extent.Row, extent.Column), last)
     elif ws.Application.WorksheetFunction.CountA(used):
         extent = used
-    for index in range(1, ws.Shapes.Count + 1):
-        shape = ws.Shapes.Item(index)
-        if shape.Visible:
-            corners = ws.Range(shape.TopLeftCell, shape.BottomRightCell)
-            if extent is None:
-                extent = corners
-            else:
-                first = ws.Cells.Item(
-                    min(extent.Row, corners.Row), min(extent.Column, corners.Column)
-                )
-                last = ws.Cells.Item(
-                    max(extent.Row + extent.Rows.Count, corners.Row + corners.Rows.Count) - 1,
-                    max(
-                        extent.Column + extent.Columns.Count, corners.Column + corners.Columns.Count
-                    )
-                    - 1,
-                )
-                extent = ws.Range(first, last)
-    return extent
+    shapes = [ws.Shapes.Item(index) for index in range(1, ws.Shapes.Count + 1)]
+    drawn = [drawn_bounds(shape) for shape in shapes if shape.Visible]
+    if not drawn:
+        return extent
+    # Not TopLeftCell and BottomRightCell: for a shape turned by other than a right angle
+    # they leave out its ends.
+    lefts, tops, rights, bottoms = zip(*drawn, strict=True)
+    corners = covering_range(ws, min(lefts), min(tops), max(rights), max(bottoms))
+    if extent is None:
+        return corners
+    first = ws.Cells.Item(min(extent.Row, corners.Row), min(extent.Column, corners.Column))
+    last = ws.Cells.Item(
+        max(extent.Row + extent.Rows.Count, corners.Row + corners.Rows.Count) - 1,
+        max(extent.Column + extent.Columns.Count, corners.Column + corners.Columns.Count) - 1,
+    )
+    return ws.Range(first, last)
 
 
 def _fitting_count(items: Any, origin: float, limit: float, *, rows: bool) -> int:

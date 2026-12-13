@@ -9,6 +9,8 @@ import os
 import pytest
 from PIL import Image
 
+from excel_catalog_pipeline.context_render import render_sheet
+from excel_catalog_pipeline.context_source import extract_sheet, rendering_snapshot, sheet_list
 from excel_catalog_pipeline.cover_render import MAX_PIXELS, render_cover
 from excel_catalog_pipeline.models import ContextConfig
 from excel_catalog_pipeline.overview_render import MAX_EDGE, render_overviews
@@ -155,6 +157,53 @@ def test_native_password_protected_sheet_still_renders_a_cover(tmp_path):
         assert picture.width == 2400
         assert_edges(picture)
     assert workbook_path.read_bytes() == data
+
+
+@pytest.mark.parametrize(
+    ("left", "top", "rotation"),
+    [
+        pytest.param(600, 400, 0, id="beyond-the-cells"),
+        pytest.param(100, 220, 90, id="right-angle"),
+        pytest.param(100, 220, 45, id="slanted"),
+    ],
+)
+def test_native_images_show_both_ends_of_a_picture_outside_the_cells(
+    tmp_path, left, top, rotation
+):
+    # The ends have their own colors, so an end that is cut off is missing from the image.
+    ends = ((255, 0, 0), (0, 0, 255))
+    source = tmp_path / "ends.png"
+    with Image.new("RGB", (800, 160), (225, 225, 225)) as image:
+        image.paste(ends[0], (0, 0, 60, 160))
+        image.paste(ends[1], (740, 0, 800, 160))
+        image.save(source)
+
+    def build(ws):
+        ws.Range("A11:B12").Value = "Text"
+        picture = ws.Shapes.AddPicture(str(source), 0, -1, left, top, 400, 80)
+        picture.Rotation = rotation
+
+    def shown(path, color):
+        with Image.open(path) as image:
+            pixels = image.convert("RGB").getcolors(image.width * image.height)
+        matching = sum(
+            count
+            for count, pixel in pixels
+            if all(abs(a - b) < 12 for a, b in zip(pixel, color, strict=True))
+        )
+        return matching / sum(count for count, _ in pixels)
+
+    data = synthetic_workbook(tmp_path / "synthetic.xlsx", build)
+    snapshot = tmp_path / "snapshot.xlsx"
+    snapshot.write_bytes(rendering_snapshot(data))
+    evidence = extract_sheet(data, sheet_list(data)[0], max_cells=1000, max_objects=1000)
+    [detail] = render_sheet(snapshot, evidence, tmp_path / "images", ContextConfig())
+    overview = render_overviews(data, ".xlsx", [("Overview", "A11:B12")], tmp_path, ContextConfig())
+    assert not overview.warnings
+    for path in (tmp_path / "images" / detail["image"], overview.images["Overview"]):
+        # Both ends are equally large, and neither is cut.
+        first, second = (shown(path, color) for color in ends)
+        assert first > 0.0005 and second == pytest.approx(first, rel=0.1)
 
 
 def test_native_overviews_fit_each_sheet_and_leave_the_source_unchanged(tmp_path):

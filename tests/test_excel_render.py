@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from excel_catalog_pipeline import excel_render
+from excel_catalog_pipeline import excel_render, overview_render
 from excel_catalog_pipeline.cover_render import render_cover
 from tests.helpers import create_workbook
 
@@ -160,6 +160,98 @@ def test_excel_starts_after_the_thread_moved(monkeypatch) -> None:
         "uninit",
         "back",
     ]
+
+
+def shape(left, top, width, height, rotation=0.0, visible=True):
+    return SimpleNamespace(
+        Left=left, Top=top, Width=width, Height=height, Rotation=rotation, Visible=visible
+    )
+
+
+@pytest.mark.parametrize(
+    ("rotation", "expected"),
+    [
+        (0, (100, 220, 500, 300)),
+        (180, (100, 220, 500, 300)),
+        # A wide frame turned by a right angle is tall, around the same center.
+        (90, (260, 60, 340, 460)),
+        (270, (260, 60, 340, 460)),
+        (45, (130.3, 90.3, 469.7, 429.7)),
+        (315, (130.3, 90.3, 469.7, 429.7)),
+    ],
+)
+def test_bounds_of_a_turned_shape_are_those_drawn(rotation, expected) -> None:
+    bounds = excel_render.drawn_bounds(shape(100, 220, 400, 80, rotation))
+    assert bounds == pytest.approx(expected, abs=0.05)
+
+
+class FailingShape(SimpleNamespace):
+    @property
+    def Rotation(self) -> float:  # noqa: N802 - Excel API name
+        raise self.error
+
+
+def test_objects_without_a_rotation_keep_their_frame() -> None:
+    frame = {"Left": 10, "Top": 20, "Width": 30, "Height": 40}
+    unsupported = OSError("Synthetic: no such property")
+    unsupported.hresult = -2147352567
+    assert excel_render.drawn_bounds(FailingShape(**frame, error=unsupported)) == (10, 20, 40, 60)
+    # Excel being busy is no answer, so it must not pass for "not turned".
+    busy = OSError("Synthetic: call was rejected by callee")
+    busy.hresult = -2147418111
+    with pytest.raises(OSError, match="rejected"):
+        excel_render.drawn_bounds(FailingShape(**frame, error=busy))
+
+
+class GridSheet:
+    """Columns of 50 points and rows of 20 points; text only in A11:B12."""
+
+    def __init__(self, *shapes) -> None:
+        self.Shapes = SimpleNamespace(Count=len(shapes), Item=lambda index: shapes[index - 1])
+        self.Cells = SimpleNamespace(Item=self.cell)
+        self.UsedRange = self.Range((11, 1), (12, 2))
+
+    @staticmethod
+    def cell(row, column):
+        return SimpleNamespace(
+            Row=row, Column=column, Top=(row - 1) * 20.0, Left=(column - 1) * 50.0
+        )
+
+    def Range(self, first, last=None):  # noqa: N802 - Excel API name
+        if last is None:
+            return self.UsedRange
+        (top, left), (bottom, right) = (
+            (item.Row, item.Column) if isinstance(item, SimpleNamespace) else item
+            for item in (first, last)
+        )
+        return SimpleNamespace(
+            Row=top,
+            Column=left,
+            Rows=SimpleNamespace(Count=bottom - top + 1),
+            Columns=SimpleNamespace(Count=right - left + 1),
+        )
+
+
+@pytest.mark.parametrize(
+    ("drawn", "expected"),
+    [
+        ([], (11, 1, 12, 2)),
+        # A picture right of and below the last cell with text.
+        ([shape(310, 410, 900, 180)], (11, 1, 30, 25)),
+        # Turned around its center: rows 4 to 24, not only rows 12 to 16.
+        ([shape(110, 230, 400, 80, 90)], (4, 1, 24, 8)),
+        ([shape(110, 230, 400, 80, 45)], (6, 1, 22, 10)),
+        ([shape(310, 410, 900, 180, visible=False)], (11, 1, 12, 2)),
+    ],
+)
+def test_overview_covers_drawings_outside_the_cells(drawn, expected) -> None:
+    area = overview_render._print_area(GridSheet(*drawn), "A11:B12")
+    assert (
+        area.Row,
+        area.Column,
+        area.Row + area.Rows.Count - 1,
+        area.Column + area.Columns.Count - 1,
+    ) == expected
 
 
 native = pytest.mark.skipif(
