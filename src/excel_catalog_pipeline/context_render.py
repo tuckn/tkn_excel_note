@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .context_source import ContextError, ImageLimitError, SheetSkipError
+from .context_source import ContextError, ImageLimitError, NothingToDrawError, SheetSkipError
 from .excel_render import covering_range, drawn_bounds, fitted_page, worksheet_snapshot
 from .models import ContextConfig
 from .render_process import run_with_time_limit
@@ -80,7 +80,7 @@ def tile_boxes(boxes: list[Box], config: ContextConfig) -> list[Box]:
 
 def _tiles(boxes: list[Box], config: ContextConfig) -> list[Box]:
     if not boxes:
-        raise SheetSkipError("Selected worksheet has no visible cells or shapes to render")
+        raise NothingToDrawError("Selected worksheet has no visible cells or shapes to render")
     left = max(0.0, min(b.left for b in boxes) - 8)
     top = max(0.0, min(b.top for b in boxes) - 8)
     right = max(b.right for b in boxes) + 8

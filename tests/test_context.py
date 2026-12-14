@@ -20,11 +20,14 @@ from excel_catalog_pipeline.context_render import Box, _cell_boxes, tile_boxes, 
 from excel_catalog_pipeline.context_source import (
     ContextError,
     ImageLimitError,
+    InputLimitError,
+    NothingToDrawError,
     SheetSkipError,
     extract_sheet,
     rendering_snapshot,
     sheet_list,
 )
+from excel_catalog_pipeline.context_tables import summarize_tables
 from excel_catalog_pipeline.models import ContextConfig, SourceConfig
 from excel_catalog_pipeline.shared_read import read_shared
 from tests.helpers import create_workbook
@@ -1099,7 +1102,7 @@ def test_long_data_range_is_summarized_when_cells_exceed_the_limit(build_setup) 
     workbook.write_bytes(
         rewrite_package(workbook.read_bytes(), {"xl/worksheets/sheet1.xml": long_sheet(60)})
     )
-    config = ContextConfig(max_cells=30)
+    config = ContextConfig(max_cells=25)
     planned = run_with(source, config, dry_run=True)["results"][0]
     assert planned["status"] == "planned" and planned["summarizedRanges"] == ["A1:B61"]
     assert planned["cellCount"] == 22
@@ -1119,6 +1122,18 @@ def test_long_data_range_is_summarized_when_cells_exceed_the_limit(build_setup) 
     ]
 
 
+def test_long_data_range_is_summarized_within_the_limits_too(build_setup) -> None:
+    source, workbook, note, _, calls, _ = build_setup
+    workbook.write_bytes(
+        rewrite_package(workbook.read_bytes(), {"xl/worksheets/sheet1.xml": long_sheet(60)})
+    )
+    result = run_with(source, ContextConfig())["results"][0]
+    assert result["status"] == "written" and result["summarizedRanges"] == ["A1:B61"]
+    evidence = saved_evidence(note)
+    assert evidence["dataSummaries"][0]["keptRows"] == "2-11, 59-61"
+    assert len(evidence["cells"]) == 28 and calls == ["Data"]
+
+
 def test_sheet_over_the_image_limit_is_rendered_again_with_ranges_summarized(
     build_setup, monkeypatch
 ) -> None:
@@ -1130,7 +1145,7 @@ def test_sheet_over_the_image_limit_is_rendered_again_with_ranges_summarized(
 
     def render(snapshot, evidence, output, config):  # type: ignore[no-untyped-def]
         rendered.append(len(evidence["cells"]))
-        if "dataSummaries" not in evidence:
+        if len(rendered) == 1:
             raise ImageLimitError("Rendering exceeds generation.limits.max_images; no AI was called")
         output.mkdir(parents=True, exist_ok=True)
         (output / "001.png").write_bytes(b"fixture image")
@@ -1139,7 +1154,8 @@ def test_sheet_over_the_image_limit_is_rendered_again_with_ranges_summarized(
     monkeypatch.setattr(context, "render_sheet", render)
     result = run()["results"][0]
     assert result["status"] == "written" and result["summarizedRanges"] == ["A1:B61"]
-    assert rendered == [122, 22] and calls == ["Data"]
+    # The first rendering has the last rows too; the second only the first ones.
+    assert rendered == [28, 22] and calls == ["Data"]
     assert saved_evidence(note)["dataSummaries"][0]["range"] == "A1:B61"
 
 
@@ -1154,7 +1170,10 @@ def test_evidence_too_long_after_rendering_is_rendered_again_with_ranges_summari
     full = extract_sheet(data, sheet_list(data)[0], max_cells=None, max_objects=10)
     for key in context.EARLIER_FINGERPRINTS:
         full.pop(key)
-    limit = len(context.evidence_payload(full, None)[0]) + 2000
+    # The last rows fit before drawing adds layout, and no longer after it.
+    careful = summarize_tables(full, [], careful=True)
+    assert careful is not None
+    limit = len(context.evidence_payload(careful, None)[0]) + 28 * 100
     rendered = []
 
     def render(snapshot, evidence, output, config):  # type: ignore[no-untyped-def]
@@ -1168,15 +1187,40 @@ def test_evidence_too_long_after_rendering_is_rendered_again_with_ranges_summari
     monkeypatch.setattr(context, "render_sheet", render)
     result = run_with(source, ContextConfig(max_input_chars=limit))["results"][0]
     assert result["status"] == "written" and result["summarizedRanges"] == ["A1:B61"]
-    assert rendered == [122, 22] and calls == ["Data"]
+    # The first rendering has the last rows too; the second only the first ones.
+    assert rendered == [28, 22] and calls == ["Data"]
     assert len(saved_evidence(note)["cells"]) == 22
+
+
+@pytest.mark.parametrize("error", [NothingToDrawError, InputLimitError])
+def test_whole_sheet_is_tried_when_its_summary_cannot_be_drawn(
+    build_setup, monkeypatch, error
+) -> None:
+    _, workbook, _, _, calls, run = build_setup
+    workbook.write_bytes(
+        rewrite_package(workbook.read_bytes(), {"xl/worksheets/sheet1.xml": long_sheet(60)})
+    )
+    rendered = []
+
+    def render(snapshot, evidence, output, config):  # type: ignore[no-untyped-def]
+        rendered.append(len(evidence["cells"]))
+        if "dataSummaries" in evidence:
+            raise error("The summary cannot be used")
+        output.mkdir(parents=True, exist_ok=True)
+        (output / "001.png").write_bytes(b"fixture image")
+        return [{"image": "001.png", "range": "$A$1:$B$61", "overview": False}]
+
+    monkeypatch.setattr(context, "render_sheet", render)
+    result = run()["results"][0]
+    assert result["status"] == "written" and "summarizedRanges" not in result
+    assert rendered[0] == 28 and rendered[-1] == 122 and calls == ["Data"]
 
 
 def test_rendering_is_retried_with_each_stronger_summary(build_setup, monkeypatch) -> None:
     _, _, note, _, calls, run = build_setup
     offered = []
 
-    def shortened(evidence, data, sheet, config):  # type: ignore[no-untyped-def]
+    def shortened(evidence, data, sheet, config, **kwargs):  # type: ignore[no-untyped-def]
         # Long data ranges first, then repeated tables, then nothing more.
         offered.append(len(evidence.get("dataSummaries", [])))
         stages = [
@@ -1266,7 +1310,7 @@ def test_wider_tiles_follow_summarized_ranges_when_still_over_the_limit(
     result = run()["results"][0]
     assert result["status"] == "written" and result["tileScale"] == 1.25
     assert result["summarizedRanges"] == ["A1:B61"]
-    assert rendered == [(122, 1200), (22, 1200), (22, 1500)] and calls == ["Data"]
+    assert rendered == [(28, 1200), (22, 1200), (22, 1500)] and calls == ["Data"]
     assert saved_evidence(note)["dataSummaries"][0]["range"] == "A1:B61"
 
 

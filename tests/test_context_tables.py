@@ -8,8 +8,12 @@ import excel_catalog_pipeline.context_tables as tables_module
 from excel_catalog_pipeline.context_source import SheetSkipError, extract_sheet, sheet_list
 from excel_catalog_pipeline.context_tables import (
     HEAD_ROWS,
+    LONG_ROWS,
+    TAIL_ROWS,
     DataRange,
+    Looks,
     fit_evidence,
+    read_looks,
     read_tables,
     shortened_evidence,
     summarize_tables,
@@ -44,6 +48,12 @@ def ledger(rows: int) -> dict:
             text(f"C{row}", "Store" if index % 3 else "Market"),
         ]
     return {"sheet": "Data", "sheetId": "1", "cells": cells, "objects": [], "styles": {"0": {}}}
+
+
+def without_package(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let the tests give cells alone, without a workbook to read tables and fills from."""
+    monkeypatch.setattr(tables_module, "read_tables", lambda data, part: [])
+    monkeypatch.setattr(tables_module, "read_looks", lambda data, part: Looks())
 
 
 def test_long_range_keeps_header_and_first_rows_and_summarizes_columns() -> None:
@@ -340,7 +350,7 @@ def test_cells_beside_block_rows_keep_their_images_but_rows_between_do_not() -> 
 def test_fit_summarizes_repeated_blocks_only_when_long_ranges_are_not_enough(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(tables_module, "read_tables", lambda data, part: [])
+    without_package(monkeypatch)
     fitted = fit_evidence(ledger(60), b"", {"part": ""}, ContextConfig(max_cells=50))
     assert "repeatedBlocks" not in fitted["dataSummaries"][0]
     fitted = fit_evidence(statements(12), b"", {"part": ""}, ContextConfig(max_cells=200))
@@ -374,86 +384,314 @@ def test_text_only_cells_are_not_measured_for_images() -> None:
     assert cells[0]["displayText"] == "A1" and "boundsPoints" not in cells[1]
 
 
-def test_fit_uses_full_evidence_while_it_fits_and_summarizes_otherwise(
+def test_fit_shortens_long_ranges_within_the_limits_and_more_over_them(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(tables_module, "read_tables", lambda data, part: [])
-    evidence = ledger(60)
+    without_package(monkeypatch)
+    # Less than LONG_ROWS data rows: the full evidence, while it fits.
+    evidence = ledger(LONG_ROWS - 1)
     assert fit_evidence(evidence, b"", {"part": ""}, ContextConfig()) is evidence
     fitted = fit_evidence(evidence, b"", {"part": ""}, ContextConfig(max_cells=50))
-    assert len(fitted["cells"]) == 33 and fitted["dataSummaries"]
+    assert fitted["dataSummaries"][0]["keptRows"] == f"2-{HEAD_ROWS + 1}"
+    # A long range is shortened although the sheet fits, with its last rows kept.
+    evidence = ledger(60)
+    fitted = fit_evidence(evidence, b"", {"part": ""}, ContextConfig())
+    assert fitted["dataSummaries"][0]["keptRows"] == "2-11, 59-61"
+    assert len(fitted["cells"]) == 3 * (1 + HEAD_ROWS + TAIL_ROWS)
+    # The last rows are given up when the sheet fits only without them.
+    fitted = fit_evidence(evidence, b"", {"part": ""}, ContextConfig(max_cells=35))
+    assert fitted["dataSummaries"][0]["keptRows"] == "2-11" and len(fitted["cells"]) == 33
     with pytest.raises(SheetSkipError, match="still does not fit"):
         fit_evidence(evidence, b"", {"part": ""}, ContextConfig(max_cells=10))
     with pytest.raises(SheetSkipError, match=r"max_cells \(10\); no content was truncated$"):
         fit_evidence(ledger(5), b"", {"part": ""}, ContextConfig(max_cells=10))
 
 
-def test_shortened_evidence_is_offered_once(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(tables_module, "read_tables", lambda data, part: [])
+def test_each_stronger_summary_is_offered_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    without_package(monkeypatch)
     monkeypatch.setattr(tables_module, "extract_sheet", lambda *args, **kwargs: ledger(60))
-    shorter = shortened_evidence(ledger(60), b"", {"part": ""}, ContextConfig())
-    assert shorter is not None and shorter["dataSummaries"]
+    careful = shortened_evidence(ledger(60), b"", {"part": ""}, ContextConfig())
+    assert careful is not None and careful["dataSummaries"][0]["keptRows"] == "2-11, 59-61"
+    short = shortened_evidence(careful, b"", {"part": ""}, ContextConfig())
+    assert short is not None and short["dataSummaries"][0]["keptRows"] == "2-11"
     # Read again, the sheet has no repeated blocks to summarize instead.
-    assert shortened_evidence(shorter, b"", {"part": ""}, ContextConfig()) is None
+    assert shortened_evidence(short, b"", {"part": ""}, ContextConfig()) is None
     assert shortened_evidence(ledger(5), b"", {"part": ""}, ContextConfig()) is None
 
 
-def test_drawn_evidence_too_long_after_long_ranges_turns_to_repeated_blocks(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    full = with_ledger_below(statements(12))
-    monkeypatch.setattr(tables_module, "read_tables", lambda data, part: [])
-    monkeypatch.setattr(tables_module, "extract_sheet", lambda *args, **kwargs: full)
-    # Before drawing, summarizing the long range alone was enough (309 cells).
-    first = fit_evidence(full, b"", {"part": ""}, ContextConfig(max_cells=310))
-    assert [item.get("repeatedBlocks") for item in first["dataSummaries"]] == [None]
-    shorter = shortened_evidence(first, b"", {"part": ""}, ContextConfig(max_cells=310))
-    assert shorter is not None
-    assert [item.get("repeatedBlocks") for item in shorter["dataSummaries"]] == [12, None]
-    assert shortened_evidence(shorter, b"", {"part": ""}, ContextConfig()) is None
+def test_rows_a_summary_would_lose_stay_as_text() -> None:
+    evidence = ledger(100)
+    cells = {cell["cell"]: cell for cell in evidence["cells"]}
+    evidence["styles"] = {
+        "0": {},
+        "1": {"strike": True},
+        "2": {"fontColor": "#FF0000"},
+        "3": {"fill": "#FFFF00"},
+        "4": {"fill": "#DDEBF7", "bold": True},
+    }
+    for name, style in {"C20": "1", "B30": "2", "A40": "3", "B45": "4"}.items():
+        cells[name]["style"] = style
+    evidence["richText"] = [
+        {"cell": "C50", "runs": [{"text": "Sto"}, {"text": "re", "strike": True}]}
+    ]
+    evidence["comments"] = [{"cell": "B55", "text": "Check this amount"}]
+    evidence["threads"] = [{"cell": "A60", "comments": []}]
+    cells["C65"]["text"] = "この金額は、翌月の請求とまとめて処理する予定です"
+    cells["C70"]["text"] = "Paid together with the order of next month"
+    cells["C75"]["text"] = "https://example.com/a/rather/long/address/without/words"
+    # A value in a column that has few, and a note to the side of the range.
+    evidence["cells"] += [text("D80", "late"), text("F85", "side note")]
+    evidence["cells"] += [number(f"E{row}", "1") for row in range(2, 102)]
+    result = summarize_tables(evidence, [], careful=True)
+    assert result is not None
+    summary = result["dataSummaries"][0]
+    assert summary["textRows"] == "20, 30, 40, 50, 55, 60, 65, 70, 80"
+    assert summary["keptRows"] == "2-11, 99-101"
+    assert summary["summarizedRows"].startswith("12-19, 21-29")
+    assert "textRows" in result["dataSummaryPolicy"]
+    marks = {item["column"]: item.get("marks") for item in summary["columns"]}
+    assert marks["C"] == {"strike": {"cells": 2, "rows": "20, 50"}}
+    assert marks["B"] == {"red": {"cells": 1, "rows": "30"}}
+    assert marks["A"] == {"yellow": {"cells": 1, "rows": "40"}}
+    kept = {cell["cell"]: cell for cell in result["cells"]}
+    assert {"A20", "B20", "C20", "E20", "D80", "A80"} <= set(kept)
+    assert not {"A45", "C75", "A85"} & set(kept)
+    # Those rows are not drawn, so they cost no image; the side note still is.
+    assert {name for name, cell in kept.items() if cell.get("inImages") is False} == {
+        f"{column}{row}" for row in (20, 30, 40, 50, 55, 60, 65, 70, 80) for column in "ABCE"
+    } | {"D80"}
+    assert result["richText"] == evidence["richText"] and "1" in result["styles"]
+    assert "textRows" not in summarize_tables(evidence, [])["dataSummaries"][0]
 
 
-def test_charts_are_described_for_evidence_without_images(tmp_path: Path) -> None:
-    chart_ns = "http://schemas.openxmlformats.org/drawingml/2006/chart"
+def test_a_rarely_filled_column_under_the_header_belongs_to_the_range() -> None:
+    evidence = ledger(100)
+    evidence["cells"] += [text("D1", "Remarks"), text("D60", "late"), text("F70", "side note")]
+    result = summarize_tables(evidence, [], careful=True)
+    assert result is not None
+    summary = result["dataSummaries"][0]
+    assert summary["range"] == "A1:D101" and summary["textRows"] == "60"
+    kept = {cell["cell"]: cell for cell in result["cells"]}
+    # The row of the remark stays with it, and neither costs an image; the side note does.
+    assert all(kept[f"{column}60"]["inImages"] is False for column in "ABCD")
+    assert "inImages" not in kept["F70"]
+
+
+def test_a_look_most_of_a_column_shares_is_not_a_mark() -> None:
+    evidence = ledger(100)
+    evidence["styles"] = {"0": {}, "1": {"fontColor": "#FF0000"}}
+    for cell in evidence["cells"]:
+        if cell["cell"].startswith("B"):
+            cell["style"] = "1"
+    result = summarize_tables(evidence, [], careful=True)
+    assert result is not None
+    summary = result["dataSummaries"][0]
+    assert "textRows" not in summary
+    assert summary["columns"][1]["marks"] == {"red": {"cells": 100, "rows": "2-101"}}
+
+
+def test_a_range_of_sentences_keeps_all_rows_and_saves_only_images() -> None:
+    cells = [text("A1", "No"), text("B1", "Requirement")]
+    for row in range(2, 82):
+        cells += [number(f"A{row}", str(row - 1))]
+        cells += [text(f"B{row}", f"利用者は、画面から{row}番目の条件を指定して受注を検索できること")]
+    evidence = {"cells": cells, "objects": []}
+    result = summarize_tables(evidence, [], careful=True)
+    assert result is not None
+    summary = result["dataSummaries"][0]
+    assert summary["textRows"] == "12-78" and summary["columns"] == []
+    assert "summarizedRows" not in summary
+    assert [cell["cell"] for cell in result["cells"]] == [cell["cell"] for cell in cells]
+    drawn = [cell["cell"] for cell in result["cells"] if "inImages" not in cell]
+    assert len(drawn) == 2 * (1 + HEAD_ROWS + TAIL_ROWS) and "B81" in drawn
+
+
+def test_a_range_painted_row_by_row_stays_whole() -> None:
+    evidence = ledger(60)
+    bars = {row: {5 + row % 7: "#5B9BD5"} for row in range(2, 62)}
+    assert summarize_tables(evidence, [], careful=True, looks=lambda: Looks(bars)) is None
+    # A column or a whole block in one color says nothing about single rows.
+    shaded = {row: {5: "#DDDDDD", 6: "#DDDDDD"} for row in range(2, 62)}
+    assert summarize_tables(evidence, [], careful=True, looks=lambda: Looks(shaded)) is not None
+    # Colored blanks of a column that has values do not make a chart.
+    blanks = {row: {3: "#FFFF00"} for row in range(20, 25)}
+    assert summarize_tables(evidence, [], careful=True, looks=lambda: Looks(blanks)) is not None
+
+
+def test_painted_cells_are_those_with_a_fill_and_no_value(tmp_path: Path) -> None:
+    fill = '<fill><patternFill patternType="solid"><fgColor rgb="FF5B9BD5"/></patternFill></fill>'
     data = rewrite_package(
         create_workbook(tmp_path / "book.xlsx").read_bytes(),
         {
+            "xl/styles.xml": (
+                f'<styleSheet xmlns="{MAIN}"><fonts><font/></fonts>'
+                f"<fills><fill/><fill/>{fill}</fills><borders><border/></borders>"
+                '<cellXfs><xf/><xf fillId="2" applyFill="1"/></cellXfs></styleSheet>'
+            ).encode(),
             "xl/worksheets/sheet1.xml": (
-                f'<worksheet xmlns="{MAIN}" xmlns:r="{RELS}"><sheetData/><drawing r:id="d1"/></worksheet>'
-            ).encode(),
-            "xl/worksheets/_rels/sheet1.xml.rels": (
-                b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-                b'<Relationship Id="d1" Target="../drawings/drawing1.xml"/></Relationships>'
-            ),
-            "xl/drawings/drawing1.xml": (
-                '<wsDr xmlns="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" '
-                f'xmlns:c="{chart_ns}" xmlns:r="{RELS}"><twoCellAnchor><from><col>3</col><row>1</row></from>'
-                '<graphicFrame><c:chart r:id="c1"/></graphicFrame></twoCellAnchor></wsDr>'
-            ).encode(),
-            "xl/drawings/_rels/drawing1.xml.rels": (
-                b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-                b'<Relationship Id="c1" Target="../charts/chart1.xml"/></Relationships>'
-            ),
-            "xl/charts/chart1.xml": (
-                f'<c:chartSpace xmlns:c="{chart_ns}" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
-                "<c:chart><c:title><c:tx><c:rich><a:p><a:r><a:t>Sales</a:t></a:r></a:p></c:rich></c:tx></c:title>"
-                "<c:plotArea><c:barChart><c:ser><c:tx><c:strRef><c:f>Data!$B$1</c:f></c:strRef></c:tx>"
-                "<c:cat><c:strRef><c:f>Data!$A$2:$A$9</c:f></c:strRef></c:cat>"
-                "<c:val><c:numRef><c:f>Data!$B$2:$B$9</c:f></c:numRef></c:val></c:ser></c:barChart>"
-                "</c:plotArea></c:chart></c:chartSpace>"
+                f'<worksheet xmlns="{MAIN}"><sheetData>'
+                '<row r="1"><c r="A1" s="1"><v>1</v></c><c r="B1" s="1"/><c r="C1"/></row>'
+                '<row r="3" hidden="1"><c r="C3" s="1"/></row></sheetData></worksheet>'
             ).encode(),
         },
     )
-    sheet = sheet_list(data)[0]
-    assert "charts" not in extract_sheet(data, sheet, max_cells=10, max_objects=10)
-    charts = extract_sheet(data, sheet, max_cells=10, max_objects=10, include_charts=True)["charts"]
-    assert charts == [
-        {
-            "cell": "D2",
-            "types": ["barChart"],
-            "title": "Sales",
-            "series": [
-                {"name": "Data!$B$1", "categories": "Data!$A$2:$A$9", "values": "Data!$B$2:$B$9"}
-            ],
-        }
-    ]
+    looks = read_looks(data, sheet_list(data)[0]["part"])
+    assert looks.painted == {1: {2: "#5B9BD5"}, 3: {3: "#5B9BD5"}}
+    assert looks.hidden_rows == {3}
+
+
+def test_bars_count_with_milestones_but_not_beside_another_table() -> None:
+    evidence = ledger(60)
+    evidence["styles"] = {"0": {}, "1": {"fill": "#EEEEEE"}}
+    # A milestone in the column of the bars.
+    evidence["cells"].append(text("E30", "★"))
+    bars = {row: {5: "#5B9BD5"} for row in range(10, 25)}
+    assert summarize_tables(evidence, [], careful=True, looks=lambda: Looks(bars)) is None
+    # One colored cell far to the side belongs to something else.
+    aside = {25: {20: "#5B9BD5"}}
+    assert summarize_tables(evidence, [], careful=True, looks=lambda: Looks(aside)) is not None
+    # Banded rows color their blanks like their values.
+    for cell in evidence["cells"]:
+        if int(cell["cell"][1:]) % 2:
+            cell["style"] = "1"
+    bands = {row: {4: "#EEEEEE"} for row in range(3, 62, 2)}
+    assert summarize_tables(evidence, [], careful=True, looks=lambda: Looks(bands)) is not None
+
+
+def test_a_range_whose_kept_rows_are_hidden_stays_whole() -> None:
+    hidden = {*range(1, 12), 59, 60, 61}
+    evidence = ledger(60)
+    shown = summarize_tables(evidence, [], careful=True, looks=lambda: Looks({}, hidden))
+    assert shown is None
+    hidden.remove(1)
+    assert summarize_tables(evidence, [], careful=True, looks=lambda: Looks({}, hidden)) is not None
+
+
+def test_sparse_values_of_a_very_long_range_stay_with_their_rows() -> None:
+    evidence = ledger(1000)
+    evidence["cells"] += [text("D1", "Code")] + [text(f"D{row}", "X1") for row in range(20, 520, 20)]
+    result = summarize_tables(evidence, [], careful=True)
+    assert result is not None
+    assert {"A40", "D40"} <= {cell["cell"] for cell in result["cells"]}
+    assert [item["column"] for item in result["dataSummaries"][0]["columns"]] == ["A", "B", "C"]
+
+
+def test_struck_through_rows_stay_even_when_they_are_most() -> None:
+    evidence = ledger(100)
+    evidence["styles"] = {"0": {}, "1": {"strike": True}}
+    for cell in evidence["cells"]:
+        if 10 < int(cell["cell"][1:]) < 80:
+            cell["style"] = "1"
+    result = summarize_tables(evidence, [], careful=True)
+    assert result is not None and len(result["cells"]) == len(evidence["cells"])
+
+
+def test_parts_that_undo_the_strike_of_a_cell_are_not_marks() -> None:
+    evidence = ledger(60)
+    evidence["styles"] = {"0": {}, "1": {"strike": True, "fill": "#FFFF00"}}
+    next(cell for cell in evidence["cells"] if cell["cell"] == "C30")["style"] = "1"
+    evidence["richText"] = [{"cell": "C30", "runs": [{"text": "Store"}]}]
+    result = summarize_tables(evidence, [], careful=True)
+    assert result is not None
+    assert result["dataSummaries"][0]["columns"][2]["marks"] == {"yellow": {"cells": 1, "rows": "30"}}
+
+
+def test_a_header_does_not_widen_a_range_over_another_table() -> None:
+    evidence = ledger(100)
+    evidence["cells"] += [text("D1", "Remarks"), text("E1", "Other")]
+    evidence["cells"] += [number(f"E{row}", str(row)) for row in range(40, 56)]
+    side = DataRange(39, 55, 5, 5, header_rows=1, table="Side", names=["x"], excel_table=True)
+    result = summarize_tables(evidence, [side], careful=True)
+    assert result is not None
+    assert [item["range"] for item in result["dataSummaries"]] == ["A1:D101"]
+    assert all("inImages" not in c for c in result["cells"] if c["cell"].startswith("E"))
+
+
+def test_evidence_that_summaries_would_lengthen_is_used_as_it_is(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    without_package(monkeypatch)
+    table = DataRange(1, 51, 1, 9, header_rows=1, table="T", names=list("abcdefghi"), excel_table=True)
+    monkeypatch.setattr(tables_module, "read_tables", lambda data, part: [table])
+    evidence = {"cells": [text(f"{'ABCDEFGHI'[row % 9]}{row}", "x") for row in range(2, 52)]}
+    size = len(tables_module.evidence_payload(evidence, None)[0])
+    config = ContextConfig(max_input_chars=size + 10)
+    assert fit_evidence(evidence, b"", {"part": ""}, config) is evidence
+
+
+def test_rows_of_marks_are_left_out_as_a_step_of_their_own(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    without_package(monkeypatch)
+    evidence = ledger(200)
+    evidence["styles"] = {"0": {}, "1": {"fill": "#FFFF00"}}
+    for cell in evidence["cells"]:
+        if int(cell["cell"][1:]) % 2:
+            cell["style"] = "1"
+    short = summarize_tables(evidence, [])
+    assert short is not None
+    size = len(tables_module.evidence_payload(short, None)[0])
+    fitted = fit_evidence(evidence, b"", {"part": ""}, ContextConfig(max_input_chars=size - 50))
+    assert fitted["dataSummaries"][0]["columns"][0]["marks"] == {"yellow": {"cells": 100}}
+    # The same step is offered once when only drawing shows that the evidence is too long.
+    monkeypatch.setattr(tables_module, "extract_sheet", lambda *args, **kwargs: {**evidence})
+    again = shortened_evidence(short, b"", {"part": ""}, ContextConfig())
+    assert again is not None and again["dataSummaries"] == fitted["dataSummaries"]
+    assert shortened_evidence(again, b"", {"part": ""}, ContextConfig()) is None
+    # It changes no image, so it is passed over when there are too many of them.
+    config = ContextConfig()
+    assert shortened_evidence(short, b"", {"part": ""}, config, fewer_images=True) is None
+
+
+def test_yellow_blanks_are_listed_with_their_rows() -> None:
+    evidence = ledger(60)
+    evidence["cells"] = [cell for cell in evidence["cells"] if cell["cell"] not in {"B30", "B31", "B40"}]
+    blanks = {30: {2: "#FFFF00"}}
+    result = summarize_tables(evidence, [], careful=True, looks=lambda: Looks(blanks))
+    assert result is not None
+    assert result["dataSummaries"][0]["yellowBlanks"] == ["B30"]
+    assert "yellowBlanks" in result["dataSummaryPolicy"]
+    # The only blank of a column counts too; a blank column in yellow does not.
+    evidence = ledger(60)
+    evidence["cells"] = [cell for cell in evidence["cells"] if cell["cell"] != "B30"]
+    evidence["cells"].append(text("D1", "Remarks"))
+    blanks = {row: {4: "#FFFF00"} for row in range(2, 62)}
+    blanks[30][2] = "#FFFF00"
+    result = summarize_tables(evidence, [], careful=True, looks=lambda: Looks(blanks))
+    assert result is not None
+    assert result["dataSummaries"][0]["yellowBlanks"] == ["B30"]
+
+
+def test_bars_in_the_color_of_a_status_cell_are_kept() -> None:
+    evidence = ledger(60)
+    evidence["styles"] = {"0": {}, "1": {"fill": "#5B9BD5"}}
+    for cell in evidence["cells"]:
+        if cell["cell"].startswith("C"):
+            cell["style"] = "1"
+    bars = {row: {5 + row % 7: "#5B9BD5"} for row in range(2, 62)}
+    assert summarize_tables(evidence, [], careful=True, looks=lambda: Looks(bars)) is None
+
+
+def test_shares_count_all_data_rows() -> None:
+    evidence = ledger(200)
+    evidence["cells"] += [text("D1", "Remarks")] + [text(f"D{row}", "X1") for row in range(50, 70)]
+    result = summarize_tables(evidence, [], careful=True)
+    assert result is not None and result["dataSummaries"][0]["textRows"] == "50-69"
+
+
+def test_a_range_around_an_excel_table_stays_whole() -> None:
+    evidence = ledger(100)
+    table = DataRange(30, 49, 3, 3, header_rows=1, table="T", names=["x"], excel_table=True)
+    assert summarize_tables(evidence, [table], careful=True) is None
+
+
+def test_fills_of_an_excel_table_beside_a_range_are_not_its_bars() -> None:
+    evidence = ledger(100)
+    for row in range(1, 102):
+        evidence["cells"].append(text(f"D{row}", "x"))
+    table = DataRange(1, 101, 4, 5, header_rows=1, table="T", names=["a", "b"], excel_table=True)
+    looks = Looks({30: {5: "#5B9BD5"}})
+    result = summarize_tables(evidence, [table], careful=True, looks=lambda: looks)
+    assert result is not None
+    # The Excel table itself is painted row by row, so it stays whole.
+    assert [item["range"] for item in result["dataSummaries"]] == ["A1:C101"]

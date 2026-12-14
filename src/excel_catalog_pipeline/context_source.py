@@ -88,6 +88,10 @@ class SheetSkipError(ContextError):
     """
 
 
+class NothingToDrawError(SheetSkipError):
+    """The evidence leaves no visible cell or shape to draw."""
+
+
 class ImageLimitError(SheetSkipError):
     """The sheet needs more images than generation.limits.max_images allows.
 

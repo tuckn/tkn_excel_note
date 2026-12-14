@@ -37,12 +37,13 @@ from .context_source import (
     ContextError,
     ImageLimitError,
     InputLimitError,
+    NothingToDrawError,
     SheetSkipError,
     extract_sheet,
     rendering_snapshot,
     sheet_list,
 )
-from .context_tables import fit_evidence, shortened_evidence
+from .context_tables import fit_evidence, shortened_evidence, whole_evidence
 from .description_cache import DescriptionCache
 from .discovery import is_source_path_in_scope
 from .generation import reference_provenance
@@ -817,18 +818,50 @@ def build_context(
                     snapshot = working / ("snapshot" + workbook.suffix)
                     snapshot.write_bytes(rendering_snapshot(data))
                     logger.info("Rendering sheet %s with native Excel.", sheet["name"])
+                    whole = False
                     try:
                         while True:
                             try:
                                 images = _draw(snapshot, evidence, images_dir, relative_dir, config)
                                 break
-                            except (ImageLimitError, InputLimitError) as exc:
+                            except (ImageLimitError, InputLimitError, NothingToDrawError) as exc:
+                                if whole:
+                                    raise
                                 # Too many images, or evidence too long once layout is
                                 # added. Each retry summarizes more: long data ranges,
                                 # then repeated tables; then there is nothing left to try.
-                                shorter = shortened_evidence(
-                                    _before_rendering(evidence), data, sheet, config
-                                )
+                                # Shortening can also leave only hidden cells, or be longer
+                                # than a few scattered values: then try the sheet as it is.
+                                unshortened = None
+                                shorter = None
+                                if isinstance(exc, NothingToDrawError):
+                                    if not evidence.get("dataSummaries"):
+                                        raise
+                                    unshortened = whole_evidence(data, sheet, config)
+                                if unshortened is None:
+                                    shorter = shortened_evidence(
+                                        _before_rendering(evidence),
+                                        data,
+                                        sheet,
+                                        config,
+                                        fewer_images=isinstance(exc, ImageLimitError),
+                                    )
+                                    if (
+                                        shorter is None
+                                        and isinstance(exc, InputLimitError)
+                                        and evidence.get("dataSummaries")
+                                    ):
+                                        unshortened = whole_evidence(data, sheet, config)
+                                if unshortened is not None:
+                                    whole = True
+                                    logger.info(
+                                        "Sheet %s: %s; rendering again with no range summarized.",
+                                        sheet["name"],
+                                        exc,
+                                    )
+                                    evidence = unshortened
+                                    result.pop("summarizedRanges", None)
+                                    continue
                                 if shorter is None:
                                     raise
                                 repeated = any(

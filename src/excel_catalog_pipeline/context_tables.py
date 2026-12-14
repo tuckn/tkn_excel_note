@@ -1,4 +1,4 @@
-"""Fit an over-limit sheet by shortening its long data ranges and summarizing them by column.
+"""Shorten the long data ranges of a sheet, summarizing their middle rows by column.
 
 A data range is an Excel table, or a run of consecutive rows that fill the same columns and
 hold numbers or dates; text written down a column, such as notes, is never shortened.
@@ -6,9 +6,17 @@ Its header and first rows stay as cells and in the images; in the other rows, co
 many values are described per column instead, so the AI still sees the table's layout and
 what its columns hold. Cells in sparse columns, such as notes beside a table, stay as cells.
 
-When that is not enough, one table repeated in short blocks, such as monthly statements
-with a title and totals between them, is summarized as one range. Below its first rows,
-the rows between blocks stay as cells but are not drawn, so the images stay few.
+Every range of LONG_ROWS data rows or more is shortened this way, whether or not the sheet
+fits generation.limits, because drawing all its rows costs many images and tells the AI
+little more. This first step is careful (`careful=True`): it also keeps the last rows, and
+gives the rows that a summary would lose as text, such as struck-through or commented rows
+and rows with sentences. A range whose cells are painted without values, such as a Gantt
+chart, stays whole, because only the images show it.
+
+Over a limit, shorter ranges are summarized too, and only the first rows are kept. When that
+is not enough, one table repeated in short blocks, such as monthly statements with a title
+and totals between them, is summarized as one range. Below its first rows, the rows between
+blocks stay as cells but are not drawn, so the images stay few.
 """
 
 from __future__ import annotations
@@ -17,11 +25,12 @@ import io
 import re
 import zipfile
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
+from xml.etree import ElementTree as ET
 
-from .adapters.cell_styles import number_text
+from .adapters.cell_styles import StyleTable, is_red, is_yellow, number_text
 from .adapters.sheet_parts import cell_ref, table_parts
 from .context_provider import evidence_payload
 from .context_source import SheetSkipError, extract_sheet
@@ -31,22 +40,45 @@ S = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 TEXT_TYPES = {"s", "str", "inlineStr"}
 # Data rows of each range kept as cells and images, under its header.
 HEAD_ROWS = 10
+# Last data rows kept too while the sheet fits generation.limits.
+TAIL_ROWS = 3
+# A range of a sheet that fits generation.limits is shortened from this many data rows; about
+# as many rows fill one image, so a shorter range would save little.
+LONG_ROWS = 50
 # A range is shortened only when at least this many rows would be summarized.
 MIN_SUMMARIZED_ROWS = 20
 # Rows allowed between two blocks of one repeated table, such as a title, totals and blanks.
 MAX_GAP_ROWS = 10
 TOP_VALUES = 5
 MAX_VALUE_CHARS = 80
+# Spans of marked rows listed for one column.
+MAX_MARK_SPANS = 30
+# A column filled in at most one of this many rows is sparse: its values stay with their rows.
+SPARSE_SHARE = 10
+# A text of this many non-ASCII characters, or of this many words, reads as a sentence.
+SENTENCE_CHARS = 20
+SENTENCE_WORDS = 6
 REFERENCE = re.compile(r"\$?([A-Z]{1,3})\$?(\d+)")
 
 SUMMARY_POLICY = (
-    "Long data ranges are shortened to fit generation.limits. For each range in dataSummaries, "
-    f"cells keep its header rows and its first {HEAD_ROWS} data rows (keptRows). In the rows of "
-    "summarizedRows, the cells of the columns listed in columns are left out of cells; images "
+    "Long data ranges are shortened. For each range in dataSummaries, cells keep its header rows "
+    "and the data rows of keptRows. In the rows of summarizedRows, the cells of the columns listed in columns are left out of cells; images "
     "show the kept rows and may also show some rows next to them. Each entry of columns covers "
     "all data rows of its column: values and blank counts, types, min and max of numbers, "
     "earliest and latest dates, distinct values, mostCommon values with counts, the last value, "
-    "and formulas with a formulaExample. Describe the range from this summary; do not invent rows."
+    "and formulas with a formulaExample. marks gives the number and rows of cells that are struck "
+    "through (strike), have red text (red) or a yellow fill (yellow). "
+    "Describe the range from this summary; do not invent rows."
+)
+YELLOW_BLANKS_POLICY = (
+    "yellowBlanks lists cells without a value that have a yellow fill, which usually asks for "
+    "a value or a check."
+)
+TEXT_ROWS_POLICY = (
+    "The rows of textRows are given in full in cells, but only as text: they hold marks, comments, "
+    "sentences or rare values that a summary would lose. Cells with inImages false are not shown "
+    "by the images; that is not a gap in the workbook or an unreadable part. A range without "
+    "columns has all its rows in cells."
 )
 REPEATED_POLICY = (
     "A range with repeatedBlocks repeats one table in that many blocks, separated by other rows "
@@ -72,6 +104,12 @@ class DataRange:
     columns: set[int] = field(default_factory=set)
     # (top, bottom, header rows) of each block, when one table repeats in blocks.
     blocks: list[tuple[int, int, int]] = field(default_factory=list)
+    # Last data rows kept as cells and images.
+    tail_rows: int = 0
+    # Rows between the kept ones whose cells all stay, as text.
+    text_rows: set[int] = field(default_factory=set)
+    # Cells without a value that a yellow fill points out.
+    yellow_blanks: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         rows = [
@@ -102,11 +140,22 @@ class DataRange:
 
     @property
     def kept_rows(self) -> Sequence[int]:
-        return self.data_rows[:HEAD_ROWS]
+        rows = self.data_rows
+        if not self.tail_rows:
+            return rows[:HEAD_ROWS]
+        return [*rows[:HEAD_ROWS], *rows[HEAD_ROWS:][-self.tail_rows :]]
+
+    @property
+    def shortened_rows(self) -> Sequence[int]:
+        """Data rows that are not kept whole: the summarized ones and those given as text."""
+        rows = self.data_rows[HEAD_ROWS:]
+        return rows[: -self.tail_rows] if self.tail_rows else rows
 
     @property
     def summarized_rows(self) -> Sequence[int]:
-        return self.data_rows[HEAD_ROWS:]
+        if not self.text_rows:
+            return self.shortened_rows
+        return [row for row in self.shortened_rows if row not in self.text_rows]
 
     @property
     def text_only_rows(self) -> range:
@@ -125,11 +174,11 @@ class DataRange:
         return row not in self._in_blocks or self.left <= column <= self.right
 
     def summarized(self, row: int, column: int) -> bool:
-        if column not in self.columns:
+        if column not in self.columns or row in self.text_rows:
             return False
         if self.blocks:
             return row in self._block_summarized
-        return row in self.summarized_rows
+        return row in self.shortened_rows
 
 
 def _position(reference: str | None) -> tuple[int, int] | None:
@@ -364,6 +413,49 @@ def _shown(cell: dict[str, Any]) -> str:
     return _clip(_value(cell))
 
 
+def _cell_marks(evidence: dict[str, Any]) -> Callable[[dict[str, Any]], set[str]]:
+    """Find the marks editors leave on a cell or a part of it: strike, red and yellow."""
+
+    def rgb(value: object) -> str | None:
+        return value[1:] if isinstance(value, str) and value.startswith("#") else None
+
+    def marks(look: dict[str, Any]) -> set[str]:
+        return {
+            name
+            for name, found in (
+                ("strike", bool(look.get("strike"))),
+                ("red", is_red(rgb(look.get("fontColor")))),
+                ("yellow", is_yellow(rgb(look.get("fill")))),
+            )
+            if found
+        }
+
+    by_style = {index: marks(look) for index, look in (evidence.get("styles") or {}).items()}
+    # The runs of a cell give the look of its whole text, which can undo that of its style.
+    by_part: dict[str, set[str]] = {
+        item["cell"]: set().union(*(marks(run) for run in item["runs"]))
+        for item in evidence.get("richText") or []
+    }
+
+    def found(cell: dict[str, Any]) -> set[str]:
+        whole = by_style.get(str(cell.get("style")), set())
+        part = by_part.get(cell["cell"])
+        return whole if part is None else part | (whole & {"yellow"})
+
+    return found
+
+
+def _sentence(cell: dict[str, Any]) -> bool:
+    """Whether a text is more than a name, code or address, so a summary would lose its words."""
+    if cell["type"] not in TEXT_TYPES:
+        return False
+    value = _value(cell).strip()
+    return (
+        sum(not char.isascii() for char in value) >= SENTENCE_CHARS
+        or len(value.split()) >= SENTENCE_WORDS
+    )
+
+
 def _kind(cell: dict[str, Any]) -> str:
     if cell["type"] in TEXT_TYPES:
         return "text"
@@ -373,7 +465,11 @@ def _kind(cell: dict[str, Any]) -> str:
 
 
 def _column_summary(
-    column: int, items: list[dict[str, Any]], header: str | None, data_rows: int
+    column: int,
+    items: list[dict[str, Any]],
+    header: str | None,
+    data_rows: int,
+    marks: Callable[[dict[str, Any]], set[str]],
 ) -> dict[str, Any]:
     result: dict[str, Any] = {"column": _column_name(column)}
     if header:
@@ -416,21 +512,35 @@ def _column_summary(
         example = next((cell for cell in formulas if cell["formula"]), None)
         if example is not None:
             result["formulaExample"] = {"cell": example["cell"], "formula": example["formula"]}
+    marked: dict[str, list[int]] = {}
+    for cell in items:
+        position = _position(cell["cell"])
+        for name in sorted(marks(cell)):
+            if position is not None:
+                marked.setdefault(name, []).append(position[0])
+    if marked:
+        result["marks"] = {
+            name: {"cells": len(rows), "rows": _spans(rows, MAX_MARK_SPANS)}
+            for name, rows in marked.items()
+        }
     return result
 
 
-def _spans(rows: Sequence[int]) -> str:
-    """Row numbers as spans, such as "2-11" or "12-20, 25-30"."""
+def _spans(rows: Sequence[int], limit: int | None = None) -> str:
+    """Row numbers as spans, such as "2-11" or "12-20, 25-30"; "…" stands for those over `limit`."""
     spans: list[list[int]] = []
     for row in rows:
         if spans and row == spans[-1][1] + 1:
             spans[-1][1] = row
         else:
             spans.append([row, row])
-    return ", ".join(f"{first}-{last}" if last > first else str(first) for first, last in spans)
+    shown = [f"{first}-{last}" if last > first else str(first) for first, last in spans]
+    return ", ".join(shown if limit is None or len(shown) <= limit else [*shown[:limit], "…"])
 
 
-def _summary(data: DataRange, grid: Grid) -> dict[str, Any]:
+def _summary(
+    data: DataRange, grid: Grid, marks: Callable[[dict[str, Any]], set[str]]
+) -> dict[str, Any]:
     rows = data.data_rows
     header_row = grid.get(data.first_data_row - 1, {}) if data.header_rows else {}
     columns = []
@@ -440,7 +550,7 @@ def _summary(data: DataRange, grid: Grid) -> dict[str, Any]:
         header = data.names[offset] if offset < len(data.names) and data.names[offset] else None
         if header is None and column in header_row:
             header = _shown(header_row[column]) or None
-        columns.append(_column_summary(column, items, header, len(rows)))
+        columns.append(_column_summary(column, items, header, len(rows), marks))
     result: dict[str, Any] = {"range": _area(data.top, data.left, data.bottom, data.right)}
     if data.table:
         result["table"] = data.table
@@ -452,25 +562,236 @@ def _summary(data: DataRange, grid: Grid) -> dict[str, Any]:
         result["totalsRows"] = _area(data.last_data_row + 1, data.left, data.bottom, data.right)
     result["dataRows"] = len(rows)
     result["keptRows"] = _spans(data.kept_rows)
-    result["summarizedRows"] = _spans(data.summarized_rows)
+    if data.columns:
+        result["summarizedRows"] = _spans(data.summarized_rows)
+    if data.text_rows:
+        result["textRows"] = _spans(sorted(data.text_rows))
+    if data.yellow_blanks:
+        result["yellowBlanks"] = data.yellow_blanks
     result["columns"] = columns
     return result
 
 
+Painted = dict[int, dict[int, str]]
+
+
+@dataclass
+class Looks:
+    """What only the saved sheet tells: the evidence holds cells with values alone."""
+
+    # Fills of the cells without a value, by row and column.
+    painted: Painted = field(default_factory=dict)
+    hidden_rows: set[int] = field(default_factory=set)
+
+
+def read_looks(data: bytes, sheet_part: str) -> Looks:
+    looks = Looks()
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        styles = StyleTable.read(archive)
+        root = ET.fromstring(archive.read(sheet_part))
+    for row in root.iter(S + "row"):
+        if row.get("hidden") in {"1", "true"} and (row.get("r") or "").isdigit():
+            looks.hidden_rows.add(int(row.get("r", "")))
+    for cell in root.iter(S + "c"):
+        style, position = cell.get("s", "0"), _position(cell.get("r"))
+        if position is None or not style.isdigit():
+            continue
+        if any(cell.find(S + tag) is not None for tag in ("v", "is", "f")):
+            continue
+        fill = styles.describe(int(style)).get("fill")
+        if fill:
+            looks.painted.setdefault(position[0], {})[position[1]] = str(fill)
+    return looks
+
+
+def _hidden(data: DataRange, hidden_rows: set[int]) -> bool:
+    """Whether the images would show no row of the range, although some of its rows are visible."""
+    drawn = {*range(data.top, data.first_data_row), *data.kept_rows}
+    drawn.update(range(data.last_data_row + 1, data.bottom + 1))
+    return drawn <= hidden_rows
+
+
+def _drawn_by_fills(
+    data: DataRange,
+    grid: Grid,
+    painted: Painted,
+    styles: dict[str, dict[str, Any]],
+    tables: list[DataRange],
+) -> bool:
+    """Whether cells without values are painted row by row, such as the bars of a Gantt chart.
+
+    The bars can lie in columns next to the range and hold a few values, such as milestones.
+    A fill that all rows share, such as a colored column, and one that most values of
+    the same row have too, such as a banded row, say nothing more about single rows.
+    """
+    rows = data.data_rows
+    # Columns of Excel tables beside the range show those tables, not this range.
+    others = {
+        column
+        for table in tables
+        if table is not data and table.top <= data.bottom and data.top <= table.bottom
+        for column in range(table.left, table.right + 1)
+    }
+    fills: dict[int, Counter[str]] = {}
+    telling: set[int] = set()
+    filled: Counter[int] = Counter()
+    for row in rows:
+        cells = grid.get(row, {})
+        filled.update(cells.keys())
+        blanks = painted.get(row)
+        if not blanks:
+            continue
+        own = Counter(
+            styles.get(str(cell.get("style")), {}).get("fill")
+            for column, cell in cells.items()
+            if data.left <= column <= data.right
+        )
+        for column, fill in blanks.items():
+            fills.setdefault(column, Counter())[fill] += 1
+            if 2 * own[fill] <= own.total():
+                telling.add(column)
+    # Columns that belong together, with at most one empty column between them.
+    used = {*filled, *fills, *grid.get(data.top, {})} - others
+    left, right = data.left, data.right
+    while near := {column for column in (left - 1, left - 2) if column in used}:
+        left = min(near)
+    while near := {column for column in (right + 1, right + 2) if column in used}:
+        right = max(near)
+    return any(
+        left <= column <= right
+        and column not in others
+        and 2 * filled[column] < len(rows)
+        and max(fills[column].values()) < len(rows)
+        for column in telling
+    )
+
+
+def _widen_to_header(data: DataRange, grid: Grid, tables: list[DataRange]) -> None:
+    """Take in the columns next to the range that its header names, such as rarely filled remarks."""
+    if data.excel_table or not data.header_rows:
+        return
+    header = grid.get(data.top, {})
+
+    def free(column: int) -> bool:
+        """Named by the header, and not part of an Excel table further down."""
+        return column in header and not any(
+            table.left <= column <= table.right
+            and table.top <= data.bottom
+            and data.top <= table.bottom
+            for table in tables
+        )
+
+    while free(data.left - 1):
+        data.left -= 1
+    while free(data.right + 1):
+        data.right += 1
+
+
+def _keep_telling_rows(
+    data: DataRange,
+    grid: Grid,
+    marks: Callable[[dict[str, Any]], set[str]],
+    commented: set[tuple[int, int]],
+    painted: Painted,
+) -> None:
+    """Choose the rows between the kept ones that stay whole as text, and the columns to summarize.
+
+    Those are rows with a comment, a sentence, a value in a column that has few, struck-through
+    text, or a color that is not simply how most of its column looks. When they are most rows, all stay.
+    """
+    rows = data.shortened_rows
+    all_rows = data.data_rows
+    cells: dict[int, dict[int, dict[str, Any]]] = {}
+    noticed: dict[int, list[int]] = {}
+    for row in all_rows:
+        for column, fill in painted.get(row, {}).items():
+            if data.left <= column <= data.right and is_yellow(fill.removeprefix("#")):
+                noticed.setdefault(column, []).append(row)
+        for column, cell in grid.get(row, {}).items():
+            if data.left <= column <= data.right:
+                cells.setdefault(column, {})[row] = cell
+    telling = {
+        row for row, column in commented if row in rows and data.left <= column <= data.right
+    }
+    for column, blanks in noticed.items():
+        # A yellow blank asks for a value; a column of them is only its look.
+        if 2 * len(blanks) <= len(all_rows):
+            data.yellow_blanks += [cell_ref(column - 1, row - 1) for row in blanks]
+    for found in cells.values():
+        between = sum(row in rows for row in found)
+        if between < MIN_SUMMARIZED_ROWS or SPARSE_SHARE * len(found) <= len(all_rows):
+            telling.update(found)
+            continue
+        counts = Counter(_value(cell) for cell in found.values())
+        looks = {row: marks(cell) for row, cell in found.items()}
+        usual = {
+            name
+            for name, count in Counter(name for look in looks.values() for name in look).items()
+            # Struck-through text is deleted, however much of it there is.
+            if name != "strike" and 2 * count > len(found)
+        }
+        for row, cell in found.items():
+            if looks[row] - usual or (_sentence(cell) and counts[_value(cell)] == 1):
+                telling.add(row)
+    telling.intersection_update(rows)
+    if 2 * len(telling) >= len(rows) or len(rows) - len(telling) < MIN_SUMMARIZED_ROWS:
+        data.text_rows = set(rows)
+        return
+    data.text_rows = telling
+    data.columns = {column for column, found in cells.items() if not telling.issuperset(row for row in found if row in rows)}
+
+
 def summarize_tables(
-    evidence: dict[str, Any], tables: list[DataRange], *, repeated: bool = False
+    evidence: dict[str, Any],
+    tables: list[DataRange],
+    *,
+    repeated: bool = False,
+    careful: bool = False,
+    looks: Callable[[], Looks] = Looks,
 ) -> dict[str, Any] | None:
     """Evidence with long data ranges shortened, or None when no range is long enough.
 
-    With `repeated`, a table repeated in blocks is summarized as one range; None when
+    With `careful`, only ranges of LONG_ROWS data rows are shortened; their last rows stay
+    too, and rows that a summary would lose stay as text. `looks` gives what the evidence
+    does not hold, and is read only when there is a long range. With `repeated`, a table repeated in blocks is summarized as one range; None when
     the sheet has no such blocks, since the result would not differ.
     """
     ranges, grid, free = _data_ranges(evidence["cells"], tables, repeated=repeated)
+    marks = _cell_marks(evidence)
+    commented = {
+        position
+        for key in ("comments", "threads")
+        for item in evidence.get(key) or []
+        if (position := _position(item.get("cell"))) is not None
+    }
+    seen: Looks | None = None
     long = []
     for item in ranges:
+        source = grid if item.excel_table else free
+        if careful:
+            if len(item.data_rows) < LONG_ROWS:
+                continue
+            if not item.excel_table and any(
+                table.left <= item.right
+                and item.left <= table.right
+                and table.top <= item.bottom
+                and item.top <= table.bottom
+                for table in tables
+            ):
+                # The cells of the Excel table would be counted as blanks of this range.
+                continue
+            seen = looks() if seen is None else seen
+            item.tail_rows = TAIL_ROWS
+            if _hidden(item, seen.hidden_rows) or _drawn_by_fills(
+                item, grid, seen.painted, evidence.get("styles") or {}, tables
+            ):
+                continue
+            _widen_to_header(item, source, tables)
+            _keep_telling_rows(item, source, marks, commented, seen.painted)
+            long.append(item)
+            continue
         if len(item.summarized_rows) < MIN_SUMMARIZED_ROWS:
             continue
-        source = grid if item.excel_table else free
         # Columns with few values in the summarized rows keep their cells.
         item.columns = {
             column
@@ -501,6 +822,14 @@ def summarize_tables(
         if position is None:
             return False
         row, column = position
+        if careful:
+            in_table = any(table.contains(row, column) for table in tables)
+            return any(
+                item.left <= column <= item.right
+                and row in item.shortened_rows
+                and (item.excel_table or not in_table)
+                for item in long
+            )
         # A table beside the blocks, such as an Excel table, keeps its images.
         return any(item.text_only(row, column) for item in repeated_ranges) and not any(
             item.contains(row, column) for item in other_ranges
@@ -532,12 +861,16 @@ def summarize_tables(
         else:
             result.pop("styles", None)
     result["dataSummaries"] = [
-        _summary(item, grid if item.excel_table else free)
+        _summary(item, grid if item.excel_table else free, marks)
         for item in sorted(long, key=lambda item: (item.top, item.left))
     ]
     result["dataSummaryPolicy"] = SUMMARY_POLICY
     if any(item.blocks for item in long):
         result["dataSummaryPolicy"] += " " + REPEATED_POLICY
+    if any(item.yellow_blanks for item in long):
+        result["dataSummaryPolicy"] += " " + YELLOW_BLANKS_POLICY
+    if any(item.text_rows for item in long):
+        result["dataSummaryPolicy"] += " " + TEXT_ROWS_POLICY
     return result
 
 
@@ -553,23 +886,73 @@ def _misfit(evidence: dict[str, Any], config: ContextConfig) -> SheetSkipError |
     return None
 
 
+# How a sheet is shortened, from the most careful way to the shortest: long ranges with the
+# rows that a summary would lose, then all ranges without them, then also without the rows of
+# marks, whose number stays, then repeated tables too.
+CAREFUL, SHORT, SHORTER, REPEATED = range(4)
+
+
+def _shortened(
+    evidence: dict[str, Any], data: bytes, sheet: dict[str, str], step: int
+) -> dict[str, Any] | None:
+    result = summarize_tables(
+        evidence,
+        read_tables(data, sheet["part"]),
+        repeated=step == REPEATED,
+        careful=step == CAREFUL,
+        looks=lambda: read_looks(data, sheet["part"]),
+    )
+    if result is None or step in {CAREFUL, SHORT}:
+        return result
+    shorter = _without_mark_rows(result)
+    # Without marks it would be the evidence of the step before again.
+    return None if step == SHORTER and shorter == result else shorter
+
+
+def _without_mark_rows(evidence: dict[str, Any]) -> dict[str, Any]:
+    """The summaries with the number of marked cells, but not their rows."""
+
+    def short(column: dict[str, Any]) -> dict[str, Any]:
+        if "marks" not in column:
+            return column
+        counts = {name: {"cells": item["cells"]} for name, item in column["marks"].items()}
+        return {**column, "marks": counts}
+
+    summaries = [
+        {**item, "columns": [short(column) for column in item["columns"]]}
+        for item in evidence["dataSummaries"]
+    ]
+    return {**evidence, "dataSummaries": summaries}
+
+
+def _step(summaries: list[dict[str, Any]]) -> int:
+    """The step that made these summaries."""
+    if any("repeatedBlocks" in item for item in summaries):
+        return REPEATED
+    # Only the careful step keeps the last rows, which makes two spans of kept rows.
+    if any("," in item["keptRows"] for item in summaries):
+        return CAREFUL
+    marks = [
+        mark
+        for item in summaries
+        for column in item["columns"]
+        for mark in column.get("marks", {}).values()
+    ]
+    return SHORTER if marks and all("rows" not in mark for mark in marks) else SHORT
+
+
 def _summaries(
     evidence: dict[str, Any],
     data: bytes,
     sheet: dict[str, str],
     config: ContextConfig,
-    modes: tuple[bool, ...] = (False, True),
+    steps: Sequence[int],
 ) -> tuple[dict[str, Any] | None, SheetSkipError | None]:
-    """The first summarized evidence that fits, or the last one tried and why it does not.
-
-    Long ranges come first; a table repeated in blocks is summarized as one range only
-    when that is not enough, so sheets that already fit keep the same evidence.
-    """
-    tables = read_tables(data, sheet["part"])
+    """The first summarized evidence that fits, or the last one tried and why it does not."""
     tried: dict[str, Any] | None = None
     problem: SheetSkipError | None = None
-    for repeated in modes:
-        summarized = summarize_tables(evidence, tables, repeated=repeated)
+    for step in steps:
+        summarized = _shortened(evidence, data, sheet, step)
         if summarized is None:
             continue
         tried, problem = summarized, _misfit(summarized, config)
@@ -579,35 +962,55 @@ def _summaries(
 
 
 def shortened_evidence(
-    evidence: dict[str, Any], data: bytes, sheet: dict[str, str], config: ContextConfig
+    evidence: dict[str, Any],
+    data: bytes,
+    sheet: dict[str, str],
+    config: ContextConfig,
+    *,
+    fewer_images: bool = False,
 ) -> dict[str, Any] | None:
-    """Evidence with long data ranges summarized, or None when there are none or it still does not fit.
+    """Evidence shortened one step further, or None when there is no step left that fits.
 
     Evidence whose long ranges were already summarized can still be too long or need too
-    many images once drawn; the sheet is then read again and summarized with repeated
-    blocks, if it has any.
+    many images once drawn; the sheet is then read again and shortened more. With
+    `fewer_images`, the step that leaves the images as they are is skipped.
     """
-    modes: tuple[bool, ...] = (False, True)
-    summaries = evidence.get("dataSummaries")
-    if summaries:
-        if any("repeatedBlocks" in item for item in summaries):
+    steps = [CAREFUL, SHORT, SHORTER, REPEATED]
+    if fewer_images:
+        steps.remove(SHORTER)
+    if evidence.get("dataSummaries"):
+        steps = [step for step in steps if step > _step(evidence["dataSummaries"])]
+        if not steps:
             return None
         evidence = extract_sheet(data, sheet, max_cells=None, max_objects=config.max_objects)
         evidence.pop("previousFingerprint", None)
         evidence.pop("legacyFingerprint", None)
-        modes = (True,)
-    summarized, problem = _summaries(evidence, data, sheet, config, modes)
+    summarized, problem = _summaries(evidence, data, sheet, config, steps)
     return None if problem is not None else summarized
+
+
+def whole_evidence(
+    data: bytes, sheet: dict[str, str], config: ContextConfig
+) -> dict[str, Any] | None:
+    """The evidence with no range shortened, or None when it does not fit the limits."""
+    evidence = extract_sheet(data, sheet, max_cells=None, max_objects=config.max_objects)
+    evidence.pop("previousFingerprint", None)
+    evidence.pop("legacyFingerprint", None)
+    return evidence if _misfit(evidence, config) is None else None
 
 
 def fit_evidence(
     evidence: dict[str, Any], data: bytes, sheet: dict[str, str], config: ContextConfig
 ) -> dict[str, Any]:
-    """Use the full evidence while it fits the cell and character limits, else summarize long ranges."""
+    """Shorten long data ranges, and shorten more while the cell and character limits need it."""
+    careful, problem = _summaries(evidence, data, sheet, config, [CAREFUL])
+    if careful is not None and problem is None:
+        return careful
+    # A summary of few, scattered values can be longer than the values themselves.
     problem = _misfit(evidence, config)
     if problem is None:
         return evidence
-    summarized, remaining = _summaries(evidence, data, sheet, config)
+    summarized, remaining = _summaries(evidence, data, sheet, config, [SHORT, SHORTER, REPEATED])
     if summarized is None:
         raise problem
     if remaining is not None:
