@@ -299,6 +299,7 @@ class _Rendered:
     all_colors: bool = False  # every text color is marked, not only red
     overview_texts: dict[str, SheetText] = field(default_factory=dict)
     source_text: str = ""  # unabridged, normalized workbook text for overview citations
+    content_sheets: list[dict[str, str]] = field(default_factory=list)
 
 
 def _render_note(
@@ -310,8 +311,15 @@ def _render_note(
     all_colors: bool = False,
     split: bool = False,
     overview: bool = False,
+    sheet_names: list[str] | None = None,
 ) -> _Rendered:
     sheets = sheet_list(data)
+    selected_names = set(sheet_names or [])
+    content_sheets = [
+        sheet
+        for sheet in sheets
+        if sheet["state"] == "visible" or sheet["name"] in selected_names
+    ]
     source_values: list[str] | None = [] if overview else None
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         options = TextOptions(marks=marks, all_colors=all_colors, line_breaks=True, tables=True)
@@ -320,20 +328,21 @@ def _render_note(
         overview_texts = {}
         if overview:
             overview_texts = read_sheet_blocks(
-                archive, sheets, replace(options, overview_connectors=True),
+                archive, content_sheets, replace(options, overview_connectors=True),
                 source_values=source_values,
             )
         texts = read_sheet_blocks(
-            archive, sheets, replace(options, structure=True, drawing_records=split),
+            archive, content_sheets, replace(options, structure=True, drawing_records=split),
             content_ranges={
                 sheet["name"]: info.sheet_inventory[sheet["id"]].content_range
-                for sheet in sheets if sheet["id"] in info.sheet_inventory
+                for sheet in content_sheets if sheet["id"] in info.sheet_inventory
             },
         )
     plan = plan_split(sheets, texts) if split else None
     worksheet_names = [
         sheet["name"] for sheet in sheets if sheet["part"].startswith("xl/worksheets/")
     ]
+    content_names = {sheet["name"] for sheet in content_sheets}
     frontmatter: dict[str, Any] = {
         "type": "ExcelExport",
         "schemaVersion": "3.0",
@@ -354,7 +363,9 @@ def _render_note(
         "contextStatus": "not-generated",
         "layout": "split" if split else "single",
         "extractedSheets": [
-            name for name in worksheet_names if texts[name].status != "unavailable"
+            name
+            for name in worksheet_names
+            if name in content_names and texts[name].status != "unavailable"
         ],
         "unsupportedSheets": [
             sheet["name"] for sheet in sheets if sheet["name"] not in worksheet_names
@@ -374,20 +385,25 @@ def _render_note(
     # Sheet files are two folders below the tables' folder.
     files = plan.table_links("../") if plan is not None else None
     for sheet in sheets:
-        body = (
-            extraction_body(
-                texts[sheet["name"]], marks=marks, files=files, all_colors=all_colors
+        if sheet["state"] != "visible" and sheet["name"] not in content_names:
+            body = "Extraction omitted because worksheet is hidden by default."
+        else:
+            body = (
+                extraction_body(
+                    texts[sheet["name"]], marks=marks, files=files, all_colors=all_colors
+                )
+                if sheet["name"] in worksheet_names
+                else "Extraction unavailable for this sheet type."
             )
-            if sheet["name"] in worksheet_names
-            else "Extraction unavailable for this sheet type."
-        )
         lines.extend([managed("sheet-text-" + sheet["id"], "#### Extracted Text\n\n" + body), ""])
     header = yaml.dump(
         frontmatter, Dumper=ExportDumper, allow_unicode=True, sort_keys=False, width=1000
     )
     text = "---\n" + header + "---\n\n" + arrange_sheets("\n".join(lines), sheets)
     corpus = "\n".join(normalized(value) for value in source_values if value) if source_values else ""
-    return _Rendered(text, sheets, texts, plan, all_colors, overview_texts, corpus)
+    return _Rendered(
+        text, sheets, texts, plan, all_colors, overview_texts, corpus, content_sheets
+    )
 
 
 def _split_folder(target: Path) -> Path:
@@ -1149,6 +1165,7 @@ def run_export(
                 all_colors=all_colors,
                 split=split,
                 overview=writing is not None,
+                sheet_names=sheet_names,
             )
             preview = rendered.text
             planned: list[str] = []
@@ -1175,7 +1192,7 @@ def run_export(
                     writing,
                     info,
                     data,
-                    rendered.sheets,
+                    rendered.content_sheets,
                     rendered.overview_texts,
                     rendered.source_text,
                     cache,

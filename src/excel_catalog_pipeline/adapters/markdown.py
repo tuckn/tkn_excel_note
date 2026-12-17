@@ -266,6 +266,8 @@ def _sheet_extraction(workbook: WorkbookInfo) -> dict[str, str]:
         status = workbook.sheet_text_status.get(name, "complete")
         if workbook.read_status != "ok":
             lines.append(f"Extraction unavailable: {workbook.read_status}.")
+        elif sheet.get("state", "visible") != "visible":
+            lines.append("Extraction omitted because worksheet is hidden by default.")
         elif status == "unavailable":
             lines.append("Extraction unavailable for this sheet type or saved sheet data.")
         elif status == "truncated":

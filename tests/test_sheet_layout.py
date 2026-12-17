@@ -46,16 +46,17 @@ def test_grouping_preserves_context_and_annotations_and_is_idempotent(newline):
     assert arrange_sheets(result, sheets, extracted={"1": "- New", "2": "- Other"}) == result
 
 
-def test_plain_pull_includes_hidden_sheets_and_distinguishes_empty_from_limit(tmp_path):
+def test_plain_pull_omits_hidden_sheets_and_distinguishes_empty_from_limit(tmp_path):
     book = create_workbook(tmp_path / "book.xlsx")
     add_second_sheet(book, hidden=True)
     source = SourceConfig("example", tmp_path, ("*.xlsx",), tmp_path / "notes")
     info = inspect_workbook(book, source, max_text_chars=3)
-    assert info.sheet_text == {"Data": ["A1:"], "Second": ["A1:"]}
-    assert info.sheet_text_status == {"Data": "truncated", "Second": "truncated"}
+    assert info.sheet_text == {"Data": ["A1:"]}
+    assert info.sheet_text_status == {"Data": "truncated", "Second": "omitted"}
     text = render_note(info, source)
     assert text.count("#### Extracted Text") == 2
-    assert text.count("character limit reached") == 2
+    assert text.count("character limit reached") == 1
+    assert "Extraction omitted because worksheet is hidden by default." in text
     assert "No text extracted" not in text
     assert "使用profile" not in text and "## ブック要約" not in text
     assert text.index("## Workbook Map") < text.index("### Data") < text.index("### Second")
@@ -64,7 +65,8 @@ def test_plain_pull_includes_hidden_sheets_and_distinguishes_empty_from_limit(tm
     info = inspect_workbook(book, source, max_text_chars=100)
     text = render_note(info, source)
     assert info.sheet_text_status["Data"] == "complete"
-    assert "No text extracted." in text and "character limit reached" not in text
+    assert "No text extracted." in text
+    assert "character limit reached" not in text
 
 
 def test_exact_limit_does_not_claim_current_sheet_was_truncated(tmp_path):

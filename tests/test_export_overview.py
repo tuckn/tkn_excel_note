@@ -187,6 +187,38 @@ def test_overview_layout_and_cache(scenario, capsys, layout, tmp_path):
         assert all("## 概要" not in p.read_text("utf-8") for p in sheets.glob("*.md"))
 
 
+def test_overview_excludes_hidden_sheet_from_ai_input(scenario, capsys):
+    book, requests, renders, _ = scenario
+    with zipfile.ZipFile(book) as archive:
+        workbook = archive.read("xl/workbook.xml").replace(
+            b'<sheet name="Notes" sheetId="2" r:id="rId3"/>',
+            b'<sheet name="Notes" sheetId="2" r:id="rId3" state="hidden"/>',
+        )
+        hidden_sheet = archive.read("xl/worksheets/sheet2.xml").replace(
+            b"See", b"Hidden-only sentinel"
+        )
+    book.write_bytes(
+        rewrite_package(
+            book.read_bytes(),
+            {
+                "xl/workbook.xml": workbook,
+                "xl/worksheets/sheet2.xml": hidden_sheet,
+            },
+        )
+    )
+
+    code, result, _ = run(capsys, book)
+    assert code == 0, result
+    evidence = requests[0]
+    assert evidence["sheetCount"] == 1
+    assert [sheet["name"] for sheet in evidence["sheets"]] == ["Data"]
+    assert "Hidden-only sentinel" not in json.dumps(evidence, ensure_ascii=False)
+    assert [name for name, _ in renders[0]] == ["Data"]
+    note = read_note(book.with_suffix(".xlsx.md"))
+    assert "Hidden-only sentinel" not in note.body
+    assert "| Notes | 2 | hidden |" in note.body
+
+
 def test_cache_controls_and_changed_inputs(scenario, capsys, tmp_path):
     book, requests, _, settings = scenario
     folder = tmp_path / "cache"

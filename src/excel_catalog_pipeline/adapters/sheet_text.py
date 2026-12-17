@@ -419,6 +419,9 @@ def read_sheet_text(
     for sheet in sheets:
         path = sheet.get("path", "")
         name = sheet.get("name", path)
+        if sheet.get("state", "visible") != "visible":
+            statuses[name] = "omitted"
+            continue
         if not path.startswith("xl/worksheets/"):
             statuses[name] = "unavailable"
             continue

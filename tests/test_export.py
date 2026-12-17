@@ -19,6 +19,7 @@ from excel_catalog_pipeline.models import AppConfig, SourceConfig, SyncConfig
 from excel_catalog_pipeline.note_frontmatter import NoteLoader
 from tests.helpers import create_workbook
 from tests.test_context import rewrite_package
+from tests.test_unified_notes import add_second_sheet
 
 
 @pytest.fixture
@@ -81,6 +82,28 @@ def test_plain_export_is_adjacent_and_independent(environment, capsys):
     assert book.read_bytes() == before and not calls
     assert not config.sources[0].note_root.exists() and not paths.app_root().exists()
     assert discover_notes(replace(config.sources[0], note_root=book.parent)) == []
+
+
+def test_export_omits_hidden_sheets_unless_explicitly_selected(environment, capsys):
+    _, book, _ = environment
+    add_second_sheet(book, hidden=True)
+    hidden = (
+        b'<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        b"<sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is>"
+        b"<t>Hidden-only sentinel</t></is></c></row></sheetData></worksheet>"
+    )
+    book.write_bytes(rewrite_package(book.read_bytes(), {"xl/worksheets/sheet2.xml": hidden}))
+
+    assert cli.main(["--json", "export", str(book)]) == 0
+    note_path = book.with_name(book.name + ".md")
+    note = read_note(note_path)
+    assert note.frontmatter["extractedSheets"] == ["Data"]
+    assert "Hidden-only sentinel" not in note.body
+    assert "Extraction omitted because worksheet is hidden by default." in note.body
+
+    assert cli.main(["--json", "export", str(book), "--context", "--sheet", "Second", "--force"]) == 0
+    note = read_note(note_path)
+    assert "Hidden-only sentinel" in note.body
 
 
 def _header(note):
