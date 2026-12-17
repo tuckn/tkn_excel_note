@@ -776,5 +776,6 @@ Python パッケージ名は `excel_catalog_pipeline` です。
 | [設定リファレンス](docs/reference/configuration.md) | すべての設定キー、既定値、設定ファイルの優先順位 |
 | [同期の仕様](docs/reference/synchronization.md) | 項目の対応、競合の解決、名前変更、状態と終了コード、レポート |
 | [ノートの形式](docs/reference/note-format.md) | Frontmatter の項目、本文の構成、Workbook Map の各列の意味 |
+| [AI エージェント用の Skill](skills/use-excel-notes/SKILL.md) | Claude Code・Codex などの AI エージェントが、このコマンドでブックを読む・書き出す・説明を付ける手順（[説明](skills/use-excel-notes/README.md)） |
 | [変更履歴](CHANGELOG.md) | バージョンごとの変更点 |
 | [ライセンス](LICENSE) | 利用許諾 |
