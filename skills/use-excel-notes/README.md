@@ -64,12 +64,14 @@ sequenceDiagram
 
 | 依存するもの | 種類・場所 | 使う処理 | ないとき |
 | --- | --- | --- | --- |
-| `tkn-excel-note` | CLI（このリポジトリ）。ブックとノートの場所は、このCLIの設定（`~/.tkn/excel_note/config.yaml`、作業フォルダの `.tkn/excel_note/config.yaml`）にある | 場所の確認、ノートの更新、書き出し、シート説明の作成 | 代理ノートの場所が指示から分かれば、既にあるノートで答え、鮮度を確かめていないことと `sourceModified` を添える。分からなければ止めて伝える |
+| `tkn-excel-note` | CLI（このリポジトリ）。ブックとノートの場所は、このCLIの設定（`~/.tkn/excel_note/config.yaml`、作業フォルダの `.tkn/excel_note/config.yaml`）にある | 場所の確認、ノートの更新、書き出し、シート説明の作成。求める版は `SKILL.md` のFrontmatterの `metadata` の `requires-cli-tkn-excel-note` | 代理ノートの場所が指示から分かれば、既にあるノートで答え、鮮度を確かめていないことと `sourceModified` を添える。分からなければ止めて伝える。下限より古いとき、設定の誤りで止まるときも同じ。上限以上なら、使ったうえで、Skillの写しが古いかもしれないことを伝える |
 | デスクトップ版のExcel | アプリ（Windows） | シートを画像にする | 既にある説明と抽出した文字だけで答え、説明が足りないことを伝える |
 | 画像を読むAI | 設定の `genai_profiles` で選んだ接続先（`tkn-excel-note` が呼ぶ） | シート説明・概要を作る | 失敗したら、結果のJSONの `message` を伝える |
 | Pythonのopenpyxl | ライブラリ | 省かれた範囲のセルを読む | 止めて伝える（既定） |
 | 代理ノート | sourceの `notes.dir` の `<ブックのファイル名>.md` | 探す、答えの材料にする | `pull` で作る。sourceがなければ `export` で書き出す |
 | 元のブック | sourceの `workbooks.dir`、または利用者が示した場所 | 鮮度を比べる、書き出す、省かれたセルを読む | 候補を示して確かめる |
+
+CLIの版を上げたら、同じ変更で `SKILL.md` の `requires-cli-tkn-excel-note` の範囲も直す（`tests/test_skill.py` が確かめる）。
 
 ## 配り方
 
