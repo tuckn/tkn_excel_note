@@ -2,7 +2,7 @@
 name: use-excel-notes
 description: Excelブック（.xlsx・.xlsm）の内容を問いに使う・Markdownにする・説明を付けるときに、CLI tkn-excel-note を使う手順。設定のsourceに入ったブックは代理ノート（Frontmatter付きのMarkdown）を先に読み、古ければAIを使わずに更新する。sourceの外のブックは export でMarkdownにする。図・配置・色・階層の意味が要るときは、画像を読むAIでシートの説明を作る。数値はセルの値から計算する。Excelファイルを新しく作る、セルの値・書式・数式を編集する作業には使わない。
 metadata:
-  requires-cli-tkn-excel-note: ">=6.0.0,<7.0.0"
+  requires-cli-tkn-excel-note: ">=6.1.0,<7.0.0"
 ---
 
 # Use Excel Notes
@@ -16,7 +16,7 @@ CLIのオプションの細部は、この手順に写さない。`tkn-excel-not
 - 使う前に、`tkn-excel-note --version` で版を確かめる。求める版は、このファイルのFrontmatterの `metadata` の `requires-cli-tkn-excel-note` にある（`>=` が下限、`<` が上限）。
 - 動かない、または下限より古いときは、CLIが使えないときとして扱う（2.1の最後の項目。それ以外の処理は、止めて伝える）。古いときは、CLIを新しくする必要を本人に伝える。CLIを入れる・新しくするかは、本人が決める。
 - 上限以上のときは、CLIを使い、このSkillの写しが古いかもしれないことを本人に伝える。引数の誤りで止まったら、CLIが使えないときとして扱う。
-- 設定の誤り（`schema_version` や未知の項目）で止まったら、設定ファイルを書き換えず、CLIが使えないときとして扱い、CLIを新しくする必要を本人に伝える。
+- 設定の版か項目の誤り（`--json` の結果の `config_errors`）で止まったら、設定ファイルを書き換えず、CLIが使えないときとして扱う。`config_errors` の `path`・`schema_version`・`supported_schema_versions`（読める版の範囲）・`key`（未知の項目）と、`message` を本人に伝える。設定の版が範囲より新しいとき、または未知の項目があるときは、CLIを新しくする必要があるかもしれないことも伝える。
 
 ## 1. 場所を設定から確かめる
 

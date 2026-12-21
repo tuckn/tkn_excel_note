@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import uuid
+from collections.abc import Iterable
 from contextlib import suppress
 from copy import deepcopy
 from dataclasses import asdict, replace
@@ -33,9 +34,11 @@ from .models import (
 )
 from .note_resources import NoteResourceError, load_note_template
 from .paths import global_config_path, project_config_path
-from .thumbnail_settings import validate_cover_image
+from .thumbnail_settings import IMAGE_KEYS, validate_cover_image
 
 SCHEMA_VERSION = "3.0.0"
+# The schema versions read here, written like a Skill's requires-cli-* range.
+SUPPORTED_SCHEMA_VERSIONS = ">=3.0.0,<3.1.0"
 GENERATION_LIMIT_KEYS = (
     "max_reference_chars",
     "max_images",
@@ -95,11 +98,39 @@ GENERATION_VIEW_KEYS = set(generation_view(ContextConfig()))
 FRONTMATTER_TERM_FORMATS = {"obsidian-link", "plain"}
 
 
+def _written_version(value: Any) -> str | None:
+    """The schema_version to report: a short printable value, or None for anything else."""
+    if isinstance(value, float) or (isinstance(value, int) and abs(value) < 10**9):
+        value = str(value)
+    return value if isinstance(value, str) and len(value) <= 100 and value.isprintable() else None
+
+
 class ConfigError(ValueError):
     """Configuration could not be loaded or validated."""
 
     config_path: Path | None = None
     config_paths: tuple[Path, ...] = ()
+
+    def __init__(self, message: str, *, reasons: Iterable[dict[str, str]] = ()) -> None:
+        super().__init__(message)
+        # Why a file's schema_version or keys were refused: `code`, and `key` for an unknown key.
+        self.reasons = tuple(reasons)
+        # The same reasons with the file they were found in, for the CLI's result.
+        self.config_errors: list[dict[str, Any]] = []
+
+    def locate(self, path: Path, raw: dict[str, Any]) -> None:
+        """Name the file that was being read."""
+        self.config_path = path.absolute()
+        version = _written_version(raw.get("schema_version"))
+        self.config_errors = [
+            {
+                **reason,
+                "path": str(self.config_path),
+                "schema_version": version,
+                "supported_schema_versions": SUPPORTED_SCHEMA_VERSIONS,
+            }
+            for reason in self.reasons
+        ]
 
 
 class ConfigLoader(yaml.SafeLoader):
@@ -200,10 +231,12 @@ def _name(value: Any, where: str, *, optional: bool = False) -> str | None:
     return value
 
 
-def _reference_settings(raw: Any, where: str, *, base_dir: Path | None = None) -> dict[str, Any]:
+def _reference_settings(
+    raw: Any, where: str, *, base_dir: Path | None = None, prefix: str | None = None
+) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ConfigError(f"{where} must be a mapping")
-    _reject_unknown(raw, {"text", "files"}, where)
+    _reject_unknown(raw, {"text", "files"}, where, prefix=prefix)
     text = raw.get("text", "")
     paths = raw.get("files", [])
     if not isinstance(text, str):
@@ -221,11 +254,13 @@ def _reference_settings(raw: Any, where: str, *, base_dir: Path | None = None) -
     return {"text": text, "files": paths}
 
 
-def _source_generation(raw: Any, where: str) -> SourceGenerationConfig:
+def _source_generation(raw: Any, where: str, *, prefix: str) -> SourceGenerationConfig:
     if not isinstance(raw, dict):
         raise ConfigError(f"{where} must be a mapping")
-    _reject_unknown(raw, {"generator", "reference"}, where)
-    reference = _reference_settings(raw.get("reference", {}), f"{where}.reference")
+    _reject_unknown(raw, {"generator", "reference"}, where, prefix=prefix)
+    reference = _reference_settings(
+        raw.get("reference", {}), f"{where}.reference", prefix=f"{prefix}.reference"
+    )
     return SourceGenerationConfig(
         generator=_name(raw.get("generator"), f"{where}.generator", optional=True),
         reference=ReferenceConfig(text=reference["text"], files=tuple(reference["files"])),
@@ -241,11 +276,17 @@ def _generation_settings(raw: dict[str, Any], where: str = "generation") -> dict
     for key, value in overrides.items():
         field = Profile.model_fields.get(key)
         if field is None:
-            raise ConfigError(f"Unknown {where}.overrides key: {key}")
+            raise ConfigError(
+                f"Unknown {where}.overrides key: {key}",
+                reasons=_unknown_keys(f"{where}.overrides", [str(key)]),
+            )
         try:
             TypeAdapter(field.rebuild_annotation()).validate_python(value, strict=True)
-        except ValidationError:
-            raise ConfigError(f"Invalid {where}.overrides.{key}") from None
+        except ValidationError as exc:
+            raise ConfigError(
+                f"Invalid {where}.overrides.{key}",
+                reasons=_extra_fields(f"{where}.overrides.{key}", exc),
+            ) from None
     if "overrides" in values:
         values["overrides"] = overrides
     if "generators" in values:
@@ -257,10 +298,10 @@ def _generation_settings(raw: dict[str, Any], where: str = "generation") -> dict
             location = f"generation.generators.{name}"
             if not isinstance(spec, dict):
                 raise ConfigError(f"{location} must be a mapping")
-            spec = _generation_settings(spec, location)
             _reject_unknown(
                 spec, {"genai_profile", "prompt_profile", "overrides", "reference"}, location
             )
+            spec = _generation_settings(spec, location)
             if "reference" in spec:
                 original_reference = spec["reference"]
                 checked = _reference_settings(original_reference, f"{location}.reference")
@@ -291,10 +332,34 @@ def _read_yaml(path: Path) -> dict[str, Any]:
     return raw
 
 
-def _reject_unknown(data: dict[str, Any], allowed: set[str], where: str) -> None:
-    unknown = sorted(set(data) - allowed)
+def _unknown_keys(prefix: str, keys: Iterable[str]) -> list[dict[str, str]]:
+    names = (f"{prefix}.{key}" if prefix else key for key in keys)
+    # YAML can hold lone surrogates, which UTF-8 output cannot.
+    return [
+        {"code": "unknown_key", "key": name.encode("utf-8", "backslashreplace").decode("utf-8")}
+        for name in names
+    ]
+
+
+def _extra_fields(prefix: str, exc: ValidationError) -> list[dict[str, str]]:
+    """Unknown keys inside a Bridge setting such as cli or azure."""
+    return _unknown_keys(prefix, (
+        ".".join(map(str, error["loc"]))
+        for error in exc.errors(include_input=False, include_url=False)
+        if error["type"] == "extra_forbidden"
+    ))
+
+
+def _reject_unknown(
+    data: dict[str, Any], allowed: set[str], where: str, *, prefix: str | None = None
+) -> None:
+    """Refuse unknown keys. `prefix` is the dotted key of `data`, when `where` is not that."""
+    unknown = sorted(map(str, set(data) - allowed))
     if unknown:
-        raise ConfigError(f"Unknown {where} key(s): {', '.join(unknown)}")
+        raise ConfigError(
+            f"Unknown {where} key(s): {', '.join(unknown)}",
+            reasons=_unknown_keys(where if prefix is None else prefix, unknown),
+        )
 
 
 def _path_value(value: Any, field: str) -> Path:
@@ -306,16 +371,23 @@ def _path_value(value: Any, field: str) -> Path:
 def _normalize_layer(data: dict[str, Any], *, base_dir: Path | None = None) -> dict[str, Any]:
     """Validate each version before merging config layers."""
     values = deepcopy(data)
-    _reject_unknown(values, TOP_LEVEL_KEYS, "top-level")
+    _reject_unknown(values, TOP_LEVEL_KEYS, "top-level", prefix="")
     version = values.get("schema_version", SCHEMA_VERSION)
     if not isinstance(version, str) or not re.fullmatch(
         r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", version
     ):
-        raise ConfigError("schema_version must be a quoted MAJOR.MINOR.PATCH version")
+        raise ConfigError(
+            "schema_version must be a quoted MAJOR.MINOR.PATCH version",
+            reasons=[{"code": "schema_version_invalid"}],
+        )
     parts = tuple(map(int, version.split(".")))
     current = tuple(map(int, SCHEMA_VERSION.split(".")))
-    if parts[0] != current[0] or parts > current:
-        raise ConfigError(f"Unsupported schema_version: {version!r}; supported {SCHEMA_VERSION}")
+    # A newer patch of a supported minor version does not change the structure.
+    if parts[0] != current[0] or parts[1] > current[1]:
+        raise ConfigError(
+            f"Unsupported schema_version: {version!r}; supported {SUPPORTED_SCHEMA_VERSIONS}",
+            reasons=[{"code": "schema_version_unsupported"}],
+        )
     values["schema_version"] = SCHEMA_VERSION
     if "genai_profiles" in values:
         profiles = values["genai_profiles"]
@@ -330,11 +402,17 @@ def _normalize_layer(data: dict[str, Any], *, base_dir: Path | None = None) -> d
             for key, value in spec.items():
                 field = Profile.model_fields.get(key)
                 if field is None:
-                    raise ConfigError(f"Unknown genai_profiles.{name} key: {key}")
+                    raise ConfigError(
+                        f"Unknown genai_profiles.{name} key: {key}",
+                        reasons=_unknown_keys(f"genai_profiles.{name}", [str(key)]),
+                    )
                 try:
                     TypeAdapter(field.rebuild_annotation()).validate_python(value, strict=True)
-                except ValidationError:
-                    raise ConfigError(f"Invalid genai_profiles.{name}.{key}") from None
+                except ValidationError as exc:
+                    raise ConfigError(
+                        f"Invalid genai_profiles.{name}.{key}",
+                        reasons=_extra_fields(f"genai_profiles.{name}.{key}", exc),
+                    ) from None
                 if key in {"model", "reasoning_effort"} and isinstance(value, str) and (
                     not value.strip() or "\x00" in value
                 ):
@@ -345,11 +423,13 @@ def _normalize_layer(data: dict[str, Any], *, base_dir: Path | None = None) -> d
                 cli["executable"] = str(((base_dir or Path.cwd()) / Path(executable).expanduser()).resolve())
     sources = values.get("sources")
     if isinstance(sources, dict):
-        for item in sources.values():
+        for source_id, item in sources.items():
             if not isinstance(item, dict) or "generation" not in item:
                 continue
             generation = item["generation"]
-            _source_generation(generation, "source.generation")
+            _source_generation(
+                generation, "source.generation", prefix=f"sources.{source_id}.generation"
+            )
             if "reference" in generation:
                 generation["reference"] = _reference_settings(
                     generation["reference"], "source.generation.reference", base_dir=base_dir
@@ -408,6 +488,7 @@ def load_config(*, explicit: Path | None = None, cwd: Path | None = None) -> App
     origins = dict.fromkeys(config_leaves(DEFAULT_CONFIG), "built-in")
     for path in candidates:
         if path.exists():
+            raw: dict[str, Any] = {}
             try:
                 raw = _read_yaml(path)
                 layer = _normalize_layer(raw, base_dir=path.parent)
@@ -416,7 +497,7 @@ def load_config(*, explicit: Path | None = None, cwd: Path | None = None) -> App
                 )}
                 validate_config(_deep_merge(DEFAULT_CONFIG, checked_layer), check_generator_links=False)
             except ConfigError as exc:
-                exc.config_path = path.absolute()
+                exc.locate(path, raw)
                 raise
             loaded_sources.append({
                 "path": str(path.absolute()),
@@ -444,6 +525,7 @@ def load_config(*, explicit: Path | None = None, cwd: Path | None = None) -> App
     return replace(config, config_details={
         "loaded_sources": loaded_sources,
         "effective_schema_version": SCHEMA_VERSION,
+        "supported_schema_versions": SUPPORTED_SCHEMA_VERSIONS,
         "winning_sources": {
             key: origins.get(key, "built-in") for key in config_leaves(resolved)
         },
@@ -457,11 +539,14 @@ def _validate_sources(raw: Any) -> list[SourceConfig]:
     sources: list[SourceConfig] = []
     for source_id, item in _source_items(raw).items():
         where = f"sources[{source_id!r}]"
-        _reject_unknown(item, SOURCE_KEYS, where)
+        prefix = f"sources.{source_id}"
+        _reject_unknown(item, SOURCE_KEYS, where, prefix=prefix)
         workbooks = item.get("workbooks", {})
         if not isinstance(workbooks, dict):
             raise ConfigError(f"{where}.workbooks must be a mapping")
-        _reject_unknown(workbooks, WORKBOOKS_KEYS, f"{where}.workbooks")
+        _reject_unknown(
+            workbooks, WORKBOOKS_KEYS, f"{where}.workbooks", prefix=f"{prefix}.workbooks"
+        )
         recursive = workbooks.get("recursive", False)
         if not isinstance(recursive, bool):
             raise ConfigError(f"{where}.workbooks.recursive must be boolean")
@@ -480,7 +565,7 @@ def _validate_sources(raw: Any) -> list[SourceConfig]:
         notes = item.get("notes")
         if not isinstance(notes, dict):
             raise ConfigError(f"{where}.notes must be a mapping")
-        _reject_unknown(notes, NOTES_KEYS, f"{where}.notes")
+        _reject_unknown(notes, NOTES_KEYS, f"{where}.notes", prefix=f"{prefix}.notes")
         template = notes.get("template", "tkn-obsidian-v1")
         if not isinstance(template, str) or not template.strip():
             raise ConfigError(f"{where}.notes.template must be a non-empty string")
@@ -506,7 +591,11 @@ def _validate_sources(raw: Any) -> list[SourceConfig]:
                 template=template,
                 frontmatter_term_format=cast(FrontmatterTermFormat, frontmatter_term_format),
                 rename_adapter=str(notes.get("rename_adapter", "report-only")),
-                generation=_source_generation(item.get("generation", {}), f"{where}.generation"),
+                generation=_source_generation(
+                    item.get("generation", {}),
+                    f"{where}.generation",
+                    prefix=f"{prefix}.generation",
+                ),
             )
         )
     return sources
@@ -581,6 +670,9 @@ def validate_config(
     cover_values = dict(cover_raw)
     enabled = cover_values.pop("enabled", True)
     image = cover_values.pop("image", {})
+    _reject_unknown(cover_values, set(asdict(CoverConfig())), "cover")
+    if isinstance(image, dict):
+        _reject_unknown(image, IMAGE_KEYS, "cover.image")
     try:
         cover = validate_cover(cover_values)
         thumbnails = validate_cover_image(image, enabled=enabled)

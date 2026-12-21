@@ -41,6 +41,7 @@ tkn-excel-note config list --json
 | `loaded_sources` | 各ファイルの絶対パス、読み込んだ `schema_version`、`effective_schema_version`。版が省略された入力は `null` で表示します。 |
 | `winning_sources` | 各設定値の決定元。ファイルの絶対パスまたは `built-in`。配列の各要素も表示します。 |
 | `effective_schema_version` | 内部で使用する設定スキーマ版。ファイルによる上書き対象ではありません。 |
+| `supported_schema_versions` | 読み込める `schema_version` の範囲（`>=3.0.0,<3.1.0`）。範囲の外の設定はエラーになります（[CLI 出力契約](cli-output.md) の `config_errors`）。 |
 | `selected_generator` / `selected_prompt_profile` / `selected_genai_profile` | 既定の生成設定と、その設定が選ぶ profile。source 固有の選択は `config.sources` で確認します。 |
 
 ## コマンドが使う設定
@@ -372,4 +373,4 @@ profile のファイル構成と作り方は「[独自の文章 profile を作�
 ## 設定ファイルの版
 
 `schema_version` は設定ファイルの形式の版で、現在は `"3.0.0"` です。
-省略した場合も `"3.0.0"` として扱います。ほかの版と、このページにないキーはエラーになります。
+省略した場合も `"3.0.0"` として扱います。`"3.0.x"` の新しいPatchも読み込みます。ほかの版と、このページにないキーはエラーになります。

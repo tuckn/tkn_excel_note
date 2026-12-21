@@ -382,7 +382,6 @@ def test_schema_version_is_current_or_omitted():
         "1.3.0",
         "2.0.0",
         "2.2.0",
-        "3.0.1",
         "3.1.0",
         "4.0.0",
     ],

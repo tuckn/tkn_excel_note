@@ -987,7 +987,11 @@ def _execute(
             "adopt",
             "status",
         }:
-            emit({"status": "config-error", "command": args.command, "message": str(exc), **error_targets(args, exc)})
+            failure = {"status": "config-error", "command": args.command, "message": str(exc),
+                       **error_targets(args, exc)}
+            if isinstance(exc, ConfigError) and exc.config_errors:
+                failure["config_errors"] = exc.config_errors
+            emit(failure)
         return 3
     except Exception as exc:  # pragma: no cover - last-resort CLI boundary
         if args.verbose:

@@ -59,6 +59,7 @@ def test_config_list_builtin_defaults_and_json_agree(capsys):
     assert payload["config"]["loadedConfigFiles"] == []
     assert set(payload["winning_sources"].values()) == {"built-in"}
     assert payload["effective_schema_version"] == "3.0.0"
+    assert payload["supported_schema_versions"] == ">=3.0.0,<3.1.0"
     assert payload["selected_generator"] is None
     assert payload["selected_prompt_profile"] == "default-ja"
     assert captured.err == ""
@@ -204,3 +205,83 @@ def test_config_list_help_and_removed_show(capsys):
     with pytest.raises(SystemExit) as show_exit:
         parser.parse_args(["config", "show"])
     assert show_exit.value.code == 2
+
+
+@pytest.mark.parametrize(
+    ("text", "version", "reasons"),
+    [
+        ('schema_version: "3.1.0"\n', "3.1.0", [("schema_version_unsupported", None)]),
+        ('schema_version: "2.0.0"\n', "2.0.0", [("schema_version_unsupported", None)]),
+        ("schema_version: 3.0\n", "3.0", [("schema_version_invalid", None)]),
+        (
+            'schema_version: "3.1.0"\nnew_b: 1\nnew_a: 1\n',
+            "3.1.0",
+            [("unknown_key", "new_a"), ("unknown_key", "new_b")],
+        ),
+        ("sync: {new: 1}\n", None, [("unknown_key", "sync.new")]),
+        ("cover: {new: 1}\n", None, [("unknown_key", "cover.new")]),
+        ("cover: {image: {new: 1}}\n", None, [("unknown_key", "cover.image.new")]),
+        ("cover: {image: {123: 1}}\n", None, [("unknown_key", "cover.image.123")]),
+        ("1: 1\nnew: 1\n", None, [("unknown_key", "1"), ("unknown_key", "new")]),
+        ("schema_version: [3, 0]\n", None, [("schema_version_invalid", None)]),
+        ('schema_version: "\\uD800"\n', None, [("schema_version_invalid", None)]),
+        (f"schema_version: 0x{'f' * 4000}\n", None, [("schema_version_invalid", None)]),
+        (
+            "generation: {generators: {a: {generators: {b: {new: 1}}}}}\n",
+            None,
+            [("unknown_key", "generation.generators.a.generators")],
+        ),
+        ("generation: {limits: {new: 1}}\n", None, [("unknown_key", "generation.limits.new")]),
+        (
+            "generation: {generators: {a: {overrides: {new: 1}}}}\n",
+            None,
+            [("unknown_key", "generation.generators.a.overrides.new")],
+        ),
+        (
+            "genai_profiles: {a: {cli: {new: 1}}}\n",
+            None,
+            [("unknown_key", "genai_profiles.a.cli.new")],
+        ),
+        (
+            "sources: {a: {workbooks: {dir: x}, notes: {dir: y, new: 1}}}\n",
+            None,
+            [("unknown_key", "sources.a.notes.new")],
+        ),
+        (
+            "sources: {a: {workbooks: {dir: x}, notes: {dir: y}, generation: {new: 1}}}\n",
+            None,
+            [("unknown_key", "sources.a.generation.new")],
+        ),
+        (
+            'sources: {"\\uD800": {generation: {new: 1}}}\n',
+            None,
+            [("unknown_key", "sources.\\ud800.generation.new")],
+        ),
+        ("sync: {max_extracted_text_chars: 0}\n", None, []),
+        ("sync: [\n", None, []),
+    ],
+)
+def test_config_errors_name_the_file_and_the_reason(tmp_path, capsys, text, version, reasons):
+    path = tmp_path / "user.yaml"
+    path.write_text(text, encoding="utf-8")
+    assert cli_module.main(["config", "list", "--json"]) == 3
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "config-error" and payload["message"]
+    assert payload["configPath"] == str(path)
+    expected = [
+        {
+            "code": code,
+            **({} if key is None else {"key": key}),
+            "path": str(path),
+            "schema_version": version,
+            "supported_schema_versions": ">=3.0.0,<3.1.0",
+        }
+        for code, key in reasons
+    ]
+    assert payload.get("config_errors", []) == expected
+
+
+def test_newer_patch_of_the_schema_version_is_read(tmp_path, capsys):
+    (tmp_path / "user.yaml").write_text('schema_version: "3.0.7"\n', encoding="utf-8")
+    assert cli_module.main(["config", "list", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["loaded_sources"][0]["schema_version"] == "3.0.7"

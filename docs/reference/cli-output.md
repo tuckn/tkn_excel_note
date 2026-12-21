@@ -16,6 +16,7 @@
 | 設定操作 | initは `status`, `command`, `configPath`。listは既存の `config`, `loaded_sources`, `winning_sources` と選択profile・schema情報。 |
 | workbook list-sheets | `command`, `status`, `sheets`。 |
 | エラー | `status`, `command`, `message` と分かる範囲の `configPath`, `inputPath`, `workbookPath`, `sourceId`, `targetPath`。パスを文章から抽出する必要はありません。 |
+| 設定の版・項目の誤り | 設定ファイルの `schema_version` の誤りか、知らない項目で止まったときは、エラーの項目に `config_errors` を加えます。各要素は `code`、`path`（設定ファイル）、`schema_version`（書かれていた版。ない・値を読めないときは `null`）、`supported_schema_versions`（読める版の範囲）です。`code` は `schema_version_unsupported`（範囲の外）、`schema_version_invalid`（形の誤り）、`unknown_key`（知らない項目。`key` に `generation.limits.new_item` の形で項目名）のどれかです。型や値の誤りでは出力しません。 |
 
 `results` がある結果では `resultCount` は省略前の全件数、`omittedResults` は省略件数です。既定で省略するのは理由・警告・競合を伴わない `unchanged`, `tracked`, `skipped`, `skip` のみです。失敗・要確認・変更対象は省略しません。`--full-output` は両形式で全件を出します。省略時の `detailsHint` は再実行時の指定方法、`detailsPath` は既存レポートの詳細JSONです。dry-runは保存せず、通常実行へ切り替えるよう求めません。
 
