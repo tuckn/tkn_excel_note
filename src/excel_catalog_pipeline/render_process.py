@@ -5,8 +5,8 @@ process has gone, and nothing in the same process can interrupt it. Rendering
 therefore runs in a spawned child process. When the limit passes, the parent
 terminates the child and the Excel instance that child started. That Excel is
 identified by the process ID of its window and the process creation time, so no
-other Excel, such as the one the user is working in, is ever stopped. An Excel that
-refuses to name its window is found on the desktop that only the child uses.
+other Excel, such as the one the user is working in, is ever stopped. An Excel
+that cannot be verified is left alone, even if it stays running.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import functools
+import logging
 import multiprocessing
 import os
 import pickle
@@ -27,7 +28,7 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 from .context_source import ContextError, SheetSkipError
-from .excel_windows import hidden_desktop_name, open_titles, quoted, windows_on
+from .excel_windows import open_titles, quoted, windows_on
 
 T = TypeVar("T")
 
@@ -45,7 +46,7 @@ _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _WAIT_OBJECT_0 = 0
 
 # Set only inside a rendering child: sends the Excel process ID and creation time.
-_announce: Callable[[int, int], None] | None = None
+_announce: Callable[[int, int, str], None] | None = None
 # Renders in this process that timed out since the last one that ended by itself.
 _timeouts_in_a_row = 0
 _ENDED = object()
@@ -102,85 +103,86 @@ def run_with_time_limit(function: Callable[..., T], args: tuple[Any, ...], secon
     return result
 
 
-def excel_started(app: Any, earlier: frozenset[int] = frozenset()) -> ExcelProcess | None:
-    """Open the Excel process `app` runs in, and tell the parent of a rendering child.
-
-    An Excel that already waits for an answer does not give its window; it is then the
-    one on the hidden desktop that was not among the `earlier` processes there. If this
-    fails, rendering goes on; what cannot be stopped later is reported then.
-    """
+def excel_started(app: Any, earlier: frozenset[int], desktop: str) -> ExcelProcess | None:
+    """Pin and verify the new Excel before allowing any mutation or cleanup."""
     try:
         hwnd = int(app.Hwnd)
         pid = _window_process(hwnd)
     except Exception:
-        return report_found(find_excel(hidden_desktop_name(), earlier))
-
-    def still_this_excel() -> bool:
-        # Excel answering after its PID was pinned proves the PID was still this Excel.
-        return int(app.Hwnd) == hwnd and _window_process(hwnd) == pid
-
-    created = _report_process(pid, still_this_excel)
-    if created is None:
+        return None
+    if not pid or pid in earlier or pid not in processes_on(desktop):
+        return None
+    excel = _open_image(pid)
+    if excel is None:
         return None
     try:
-        return _open_excel(pid, created)
-    except Exception:
-        return None
-
-
-def _report_process(pid: int, still_same: Callable[[], bool]) -> int | None:
-    """Send the PID with its creation time, read while a handle keeps the PID in use."""
-    try:
-        created = _creation_time(pid, still_same)
-    except Exception:
-        return None
-    if not pid or created is None:
-        return None
-    if _announce is not None:
-        _announce(pid, created)
-    return created
-
-
-def report_found(excel: ExcelProcess | None) -> ExcelProcess | None:
-    """Tell the parent of a rendering child about an Excel found on the hidden desktop."""
-    if excel is not None and _announce is not None:
         created = _handle_creation_time(excel.handle)
-        if created is not None:
-            _announce(excel.pid, created)
-    return excel
+        if (
+            created is None
+            or int(app.Hwnd) != hwnd
+            or _window_process(hwnd) != pid
+            or pid not in processes_on(desktop)
+        ):
+            excel.close()
+            return None
+        if _announce is not None:
+            _announce(pid, created, desktop)
+        return excel
+    except Exception:
+        excel.close()
+        return None
 
 
 def processes_on(desktop: str) -> frozenset[int]:
     return frozenset(window.process for window in windows_on(desktop))
 
 
-def find_excel(
-    desktop: str, earlier: frozenset[int] = frozenset(), *, since: int = 0
-) -> ExcelProcess | None:
-    """The Excel with windows on a desktop only one rendering process uses.
+def process_ids() -> frozenset[int]:
+    """Snapshot all process IDs before COM activation, or stop if it cannot be read."""
+    from ctypes import wintypes
 
-    None when there is none or more than one that was not there `earlier` and was
-    created at or after `since`, a process creation time.
-    """
-    found: list[ExcelProcess] = []
+    class ProcessEntry(ctypes.Structure):
+        _fields_ = [
+            ("size", wintypes.DWORD),
+            ("usage", wintypes.DWORD),
+            ("pid", wintypes.DWORD),
+            ("heap", ctypes.c_size_t),
+            ("module", wintypes.DWORD),
+            ("threads", wintypes.DWORD),
+            ("parent", wintypes.DWORD),
+            ("priority", wintypes.LONG),
+            ("flags", wintypes.DWORD),
+            ("image", wintypes.WCHAR * 260),
+        ]
+
     try:
-        for pid in processes_on(desktop) - earlier:
-            excel = _open_image(pid)
-            if excel is None:
-                continue
-            found.append(excel)
-            created = _handle_creation_time(excel.handle)
-            # Its windows are still there while the handle keeps the PID in use.
-            if created is None or created < since or pid not in processes_on(desktop):
-                found.remove(excel)
-                excel.close()
-    except (AttributeError, OSError):
-        pass
-    if len(found) == 1:
-        return found[0]
-    for excel in found:
-        excel.close()
-    return None
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        kernel.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        kernel.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(ProcessEntry)]
+        kernel.Process32FirstW.restype = wintypes.BOOL
+        kernel.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(ProcessEntry)]
+        kernel.Process32NextW.restype = wintypes.BOOL
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel.CloseHandle.restype = wintypes.BOOL
+        handle = kernel.CreateToolhelp32Snapshot(2, 0)
+        if handle == ctypes.c_void_p(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            entry = ProcessEntry()
+            entry.size = ctypes.sizeof(entry)
+            found = set()
+            ok = kernel.Process32FirstW(handle, ctypes.byref(entry))
+            while ok:
+                found.add(int(entry.pid))
+                ok = kernel.Process32NextW(handle, ctypes.byref(entry))
+            if ctypes.get_last_error() != 18 or not found:  # ERROR_NO_MORE_FILES
+                raise ctypes.WinError(ctypes.get_last_error())
+            return frozenset(found)
+        finally:
+            kernel.CloseHandle(handle)
+    except (AttributeError, OSError) as exc:
+        raise ContextError("Could not check existing processes; Excel rendering was not started.") from exc
 
 
 def leave_excel(excel: ExcelProcess) -> None:
@@ -227,6 +229,7 @@ def _supervise(request: Path, args: tuple[Any, ...], deadline: float) -> tuple[b
         target=_child_main, args=(sender, str(request)), name="excel-render", daemon=True
     )
     excel: ExcelProcess | None = None
+    desktop = ""
     titles: list[str] = []
     # Wait for a child that answered to close by itself; stop any other at once.
     grace = 0.0
@@ -236,10 +239,11 @@ def _supervise(request: Path, args: tuple[Any, ...], deadline: float) -> tuple[b
         while True:
             message = _receive(receiver, deadline)
             if message is None:
-                if excel is None:
-                    excel = _child_excel(child)
-                if excel is not None:
-                    titles = open_titles(excel.pid, hidden_desktop_name(child.pid))
+                if excel is not None and desktop:
+                    try:
+                        titles = open_titles(excel.pid, desktop)
+                    except OSError as exc:
+                        logging.getLogger(__name__).warning("Could not inspect Excel windows: %s", exc)
                 break
             if message is _ENDED:
                 raise ContextError(
@@ -249,6 +253,7 @@ def _supervise(request: Path, args: tuple[Any, ...], deadline: float) -> tuple[b
             if message[0] == "excel":
                 if excel is None:
                     excel = _open_excel(message[1], message[2])
+                    desktop = message[3]
                 continue
             _, returned, value, updated = message
             if updated is not None:
@@ -261,22 +266,9 @@ def _supervise(request: Path, args: tuple[Any, ...], deadline: float) -> tuple[b
     finally:
         sender.close()
         receiver.close()
-        outcome = _stop(child, excel or _child_excel(child), grace=grace)
+        outcome = _stop(child, excel, grace=grace)
+        logging.getLogger(__name__).info("Excel rendering cleanup: %s.", outcome)
     raise _TimedOut(outcome, titles)
-
-
-def _child_excel(child: BaseProcess) -> ExcelProcess | None:
-    """The Excel of a child that could not say which one it started."""
-    if child.pid is None:
-        return None
-    try:
-        started = _creation_time(child.pid)
-    except (AttributeError, OSError):
-        return None
-    if started is None:
-        return None
-    # An earlier child with the same, reused PID may have left its Excel on that desktop.
-    return find_excel(hidden_desktop_name(child.pid), since=started)
 
 
 def _receive(receiver: Any, deadline: float) -> Any:
@@ -327,9 +319,12 @@ def end_excel(excel: ExcelProcess, grace: float = 0.0) -> str:
     """Stop an Excel that is still running after `grace` seconds, and close its handle."""
     try:
         if excel.wait(grace):
-            return "exited"
-        excel.terminate()
-        return "stopped" if excel.wait(TERMINATE_WAIT_SECONDS) else "running"
+            outcome = "exited"
+        else:
+            excel.terminate()
+            outcome = "stopped" if excel.wait(TERMINATE_WAIT_SECONDS) else "running"
+        logging.getLogger(__name__).info("Verified Excel cleanup: %s.", outcome)
+        return outcome
     finally:
         excel.close()
 
@@ -341,8 +336,8 @@ def _child_main(sender: Any, request: str) -> None:
     with contextlib.suppress(AttributeError, OSError, ValueError):
         os.dup2(sys.stderr.fileno(), 1)
 
-    def announce(pid: int, created: int) -> None:
-        sender.send(("excel", pid, created))
+    def announce(pid: int, created: int, desktop: str) -> None:
+        sender.send(("excel", pid, created, desktop))
 
     _announce = announce
     args: tuple[Any, ...] | None = None

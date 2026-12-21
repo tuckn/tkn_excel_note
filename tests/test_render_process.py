@@ -39,12 +39,16 @@ def _hang() -> None:
 
 
 def _report_then_hang(pid: int) -> None:
-    render_process._report_process(pid, lambda: True)
+    created = render_process._creation_time(pid)
+    assert created is not None and render_process._announce is not None
+    render_process._announce(pid, created, "")
     time.sleep(120)
 
 
 def _report_and_return(pid: int) -> str:
-    render_process._report_process(pid, lambda: True)
+    created = render_process._creation_time(pid)
+    assert created is not None and render_process._announce is not None
+    render_process._announce(pid, created, "")
     return "rendered"
 
 
@@ -253,45 +257,30 @@ class FakeExcel:
 
 
 @pytest.mark.parametrize(
-    ("handles", "window_known", "expected"),
+    ("handles", "earlier", "desktop_pids", "expected"),
     [
-        ([4000, 4000], True, [(4001, 99)]),
-        # Excel ended and another took its PID before the PID was pinned.
-        ([4000, 5000], True, []),
-        # Without a known window the session still renders; a timeout then says so.
-        ([4000, 4000], False, []),
+        ([4000, 4000], frozenset(), {4001}, True),
+        ([4000, 4000], frozenset({4001}), {4001}, False),
+        ([4000, 5000], frozenset(), {4001}, False),
+        ([4000, 4000], frozenset(), set(), False),
     ],
 )
-def test_isolated_excel_session_reports_the_excel_it_started(
-    monkeypatch, handles, window_known, expected
+def test_only_new_excel_on_private_desktop_is_verified(
+    monkeypatch, handles, earlier, desktop_pids, expected
 ):
     reported = []
+    closed = []
     monkeypatch.setattr(render_process, "_announce", lambda *item: reported.append(item))
-
-    def window_process(hwnd):
-        if not window_known:
-            raise OSError("no window")
-        return hwnd + 1
-
-    def creation_time(pid, still_same=None):
-        return 99 if still_same is None or still_same() else None
-
-    monkeypatch.setattr(render_process, "_window_process", window_process)
-    monkeypatch.setattr(render_process, "_creation_time", creation_time)
-    sheet = SimpleNamespace()
-    workbook = SimpleNamespace(Worksheets=lambda name: sheet, Close=lambda **kwargs: None)
-    app = FakeExcel(handles, workbook)
-    pythoncom = SimpleNamespace(CoInitialize=lambda: None, CoUninitialize=lambda: None)
-    client = SimpleNamespace(DispatchEx=lambda name: app)
-    monkeypatch.setattr(
-        excel_render.importlib,
-        "import_module",
-        lambda name: pythoncom if name == "pythoncom" else client,
-    )
-    monkeypatch.setattr(excel_render.os, "name", "nt")
-    with excel_render.worksheet_snapshot(Path("snapshot.xlsx"), "Data") as ws:
-        assert ws is sheet
-    assert reported == expected
+    monkeypatch.setattr(render_process, "_window_process", lambda hwnd: hwnd + 1)
+    monkeypatch.setattr(render_process, "processes_on", lambda desktop: desktop_pids)
+    process = SimpleNamespace(handle=7, pid=4001, close=lambda: closed.append(True))
+    monkeypatch.setattr(render_process, "_open_image", lambda pid: process)
+    monkeypatch.setattr(render_process, "_handle_creation_time", lambda handle: 99)
+    result = render_process.excel_started(FakeExcel(handles, None), earlier, "private")
+    assert (result is process) is expected
+    assert reported == ([(4001, 99, "private")] if expected else [])
+    if handles == [4000, 5000]:
+        assert closed == [True]
 
 
 native = pytest.mark.skipif(

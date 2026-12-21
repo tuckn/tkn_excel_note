@@ -1,9 +1,9 @@
 """Find the windows of an Excel that runs on a desktop nobody sees.
 
-Excel can ask something as it starts, such as its privacy notice. It then refuses
+Excel can ask something after it starts, such as its privacy notice. It then refuses
 every call, Quit included, until someone answers. Rendering starts Excel on a desktop
-of its own, so nobody sees the question; its title is what can be reported. That
-desktop also tells which Excel was started when Excel itself does not answer.
+of its own, so nobody sees the question; its title is what can be reported after the
+instance has been verified.
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ import ctypes
 import functools
 import os
 import sys
+import uuid
 from dataclasses import dataclass
 from typing import Any
 
@@ -33,12 +34,16 @@ class Window:
 
 
 def hidden_desktop_name(process: int | None = None) -> str:
-    """The desktop on which one rendering process, by default this one, starts Excel."""
+    """The prefix for desktops created by a rendering process."""
     return f"{HIDDEN_DESKTOP}-{os.getpid() if process is None else process}"
 
 
+def new_hidden_desktop_name() -> str:
+    return f"{hidden_desktop_name()}-{uuid.uuid4().hex}"
+
+
 def windows_on(desktop: str | None) -> list[Window]:
-    """Top-level windows on a desktop, or on that of this thread; none if it is absent."""
+    """Top-level windows on a desktop, or on that of this thread."""
     if sys.platform != "win32":
         return []
     from ctypes import wintypes
@@ -48,7 +53,7 @@ def windows_on(desktop: str | None) -> list[Window]:
     if desktop is not None:
         handle = user32.OpenDesktopW(desktop, 0, False, _READ_ACCESS)
         if not handle:
-            return []
+            raise ctypes.WinError(ctypes.get_last_error())
     found: list[Window] = []
 
     def add(hwnd: int, _: int) -> bool:
@@ -63,7 +68,8 @@ def windows_on(desktop: str | None) -> list[Window]:
         return True
 
     try:
-        user32.EnumDesktopWindows(handle, _enum_callback()(add), 0)
+        if not user32.EnumDesktopWindows(handle, _enum_callback()(add), 0):
+            raise ctypes.WinError(ctypes.get_last_error())
     finally:
         if handle:
             user32.CloseDesktop(handle)

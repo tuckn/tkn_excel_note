@@ -79,10 +79,9 @@ def session(monkeypatch):
 
     def run(app: FakeExcel, body=lambda: None, *, titles=(), identified=True) -> list[str]:
         found = process if identified else None
-        monkeypatch.setattr(excel_render, "_hidden_desktop", contextlib.nullcontext)
-        monkeypatch.setattr(excel_render, "processes_on", lambda desktop: frozenset())
-        monkeypatch.setattr(excel_render, "excel_started", lambda app, earlier: found)
-        monkeypatch.setattr(excel_render, "find_excel", lambda desktop, earlier: found)
+        monkeypatch.setattr(excel_render, "_hidden_desktop", lambda: contextlib.nullcontext("private"))
+        monkeypatch.setattr(excel_render, "process_ids", frozenset)
+        monkeypatch.setattr(excel_render, "excel_started", lambda app, earlier, desktop: found)
         monkeypatch.setattr(excel_render, "open_titles", lambda pid, desktop: list(titles))
         monkeypatch.setattr(excel_render, "end_excel", lambda _: ended.append("stop") or "stopped")
         monkeypatch.setattr(excel_render, "leave_excel", lambda _: ended.append("leave"))
@@ -124,17 +123,6 @@ def test_a_refusal_found_while_rendering_is_not_asked_again(session, monkeypatch
     assert session.ended == ["stop", "com"]
 
 
-def test_an_excel_found_later_is_reported_to_the_parent(monkeypatch) -> None:
-    reported = []
-    excel = SimpleNamespace(pid=4001, handle=7)
-    assert render_process.report_found(excel) is excel
-    monkeypatch.setattr(render_process, "_announce", lambda *item: reported.append(item))
-    monkeypatch.setattr(render_process, "_handle_creation_time", lambda handle: 99)
-    assert render_process.report_found(excel) is excel
-    assert render_process.report_found(None) is None
-    assert reported == [(4001, 99)]
-
-
 def test_a_refusal_is_seen_where_pywin32_hides_it() -> None:
     def refuse(*args: Any) -> None:
         raise Refused()
@@ -147,9 +135,9 @@ def test_a_refusal_is_seen_where_pywin32_hides_it() -> None:
 
 
 def test_a_refusal_without_a_window_still_explains_what_to_do(session) -> None:
-    with pytest.raises(ContextError, match="check whether it asks something") as caught:
+    with pytest.raises(ContextError, match="Could not verify") as caught:
         session(FakeExcel(), identified=False)
-    assert "could not be identified and may still be running" in str(caught.value)
+    assert "without closing the unverified Excel" in str(caught.value)
     assert session.ended == ["com"]
 
 
@@ -177,17 +165,48 @@ def test_an_excel_that_refuses_to_quit_is_stopped_and_the_result_kept(session) -
     assert app.calls == ["close", "quit"]
 
 
-def test_an_unidentified_excel_that_refuses_to_quit_is_reported(session, caplog) -> None:
-    with pytest.raises(Refused):
-        session(FakeExcel(refusals=0, quits=False), identified=False)
+def test_an_unidentified_excel_is_not_modified_or_closed(session) -> None:
+    app = FakeExcel(refusals=0)
+    with pytest.raises(ContextError, match="Could not verify"):
+        session(app, identified=False)
+    assert app.calls == []
+    assert session.ended == ["com"]
 
-    def body() -> None:
-        raise RuntimeError("Synthetic rendering error")
 
-    # The first error says more than the one from closing.
-    with pytest.raises(RuntimeError, match="Synthetic"):
-        session(FakeExcel(refusals=0, quits=False), body, identified=False)
-    assert "Could not close Excel after the error" in caplog.text
+def test_existing_excel_is_not_touched_even_if_com_returns_it(monkeypatch) -> None:
+    operations: list[str] = []
+    app = FakeExcel(refusals=0)
+    com = SimpleNamespace(CoInitialize=lambda: None, CoUninitialize=lambda: operations.append("com"))
+    client = SimpleNamespace(DispatchEx=lambda name: app)
+    modules = {"pythoncom": com, "win32com.client": client}
+    monkeypatch.setattr(excel_render.importlib, "import_module", modules.__getitem__)
+    monkeypatch.setattr(excel_render, "process_ids", lambda: frozenset({4001}))
+    monkeypatch.setattr(render_process, "_window_process", lambda hwnd: 4001)
+    with pytest.raises(ContextError, match="Could not verify"), excel_render._excel_session(
+        Path("snapshot.xlsx"), "private"
+    ):
+        pytest.fail("rendering must not start")
+    assert app.calls == []
+    assert "Visible" not in app.__dict__
+    assert operations == ["com"]
+
+
+def test_process_snapshot_failure_prevents_excel_activation(monkeypatch) -> None:
+    calls = []
+
+    def fail() -> None:
+        raise ContextError("Could not check existing processes")
+
+    com = SimpleNamespace(CoInitialize=lambda: None, CoUninitialize=lambda: calls.append("com"))
+    client = SimpleNamespace(DispatchEx=lambda name: calls.append("start"))
+    modules = {"pythoncom": com, "win32com.client": client}
+    monkeypatch.setattr(excel_render.importlib, "import_module", modules.__getitem__)
+    monkeypatch.setattr(excel_render, "process_ids", fail)
+    with pytest.raises(ContextError, match="Could not check existing processes"), excel_render._excel_session(
+        Path("snapshot.xlsx"), "private"
+    ):
+        pytest.fail("rendering must not start")
+    assert calls == ["com"]
 
 
 def test_an_excel_that_does_not_stop_is_not_reported_as_stopped() -> None:
@@ -250,27 +269,7 @@ def test_titles_leave_out_the_workbook_and_windows_not_shown(monkeypatch) -> Non
     assert excel_windows.quoted(["A", "B"]) == '"A", "B"'
 
 
-ASK = f"""
-import ctypes, os, sys, threading
-from ctypes import wintypes
-# Never stays behind, also when the code under test does not stop it.
-threading.Timer(60, lambda: os._exit(0)).start()
-user32 = ctypes.WinDLL("user32")
-user32.CreateDesktopW.restype = wintypes.HANDLE
-user32.SetThreadDesktop.argtypes = [wintypes.HANDLE]
-desktop = user32.CreateDesktopW(sys.argv[1], None, None, 0, 0x00CF, None)
-assert desktop and user32.SetThreadDesktop(desktop)
-user32.MessageBoxW(None, "Synthetic text", "{QUESTION}", 0)
-"""
-
-
-def _ask(desktop: str) -> subprocess.Popen[bytes]:
-    """A process of this test that shows a question where rendering starts Excel."""
-    return subprocess.Popen([sys.executable, "-c", ASK, desktop])
-
-
-def _ask_then_hang() -> None:
-    _ask(excel_windows.hidden_desktop_name())
+def _hang_without_reporting() -> None:
     time.sleep(120)
 
 
@@ -283,50 +282,18 @@ def _wait_for(condition, seconds: float = 20) -> Any:
     raise AssertionError("The condition was not met in time")
 
 
-@pytest.fixture
-def python_as_excel(monkeypatch):
-    # A process of this test stands in for Excel; the real check expects excel.exe.
+@windows_only
+def test_a_timeout_does_not_stop_an_unreported_process(monkeypatch) -> None:
     monkeypatch.setattr(render_process, "EXCEL_IMAGE", "python.exe")
     monkeypatch.setattr(render_process, "_timeouts_in_a_row", 0)
-
-
-@windows_only
-def test_an_excel_that_does_not_answer_is_found_on_its_own_desktop(python_as_excel) -> None:
-    desktop = excel_windows.hidden_desktop_name()
-    assert render_process.find_excel(desktop) is None
-    first = _ask(desktop)
-    second = None
+    process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
     try:
-        excel = _wait_for(lambda: render_process.find_excel(desktop))
-        _wait_for(lambda: excel_windows.open_titles(excel.pid, desktop) == [QUESTION])
-        # One that was there before is not the one just started.
-        assert render_process.find_excel(desktop, frozenset({excel.pid})) is None
-        created = render_process._creation_time(excel.pid)
-        same = render_process.find_excel(desktop, since=created)
-        assert same is not None and same.pid == excel.pid
-        same.close()
-        assert render_process.find_excel(desktop, since=created + 1) is None
-        second = _ask(desktop)
-        _wait_for(lambda: len(render_process.processes_on(desktop)) == 2)
-        # Nor is one of two picked by chance.
-        assert render_process.find_excel(desktop) is None
-        assert render_process.end_excel(excel) == "stopped"
-        assert first.wait(timeout=10) is not None
-        remaining = _wait_for(lambda: render_process.find_excel(desktop))
-        assert render_process.end_excel(remaining) == "stopped"
-        assert second.wait(timeout=10) is not None
+        with pytest.raises(render_process.RenderTimeoutError, match="could not be identified"):
+            render_process.run_with_time_limit(_hang_without_reporting, (), 2)
+        assert process.poll() is None
     finally:
-        for process in (first, second):
-            if process is not None and process.poll() is None:
-                process.kill()
-
-
-@windows_only
-def test_a_timeout_names_the_question_and_stops_an_unreported_excel(python_as_excel) -> None:
-    with pytest.raises(render_process.RenderTimeoutError) as caught:
-        render_process.run_with_time_limit(_ask_then_hang, (), 8)
-    assert f'Excel was showing "{QUESTION}"' in str(caught.value)
-    assert "Stopped the Excel instance" in str(caught.value)
+        process.terminate()
+        process.wait(timeout=10)
 
 
 def _show_question(app: Any) -> None:
@@ -374,7 +341,7 @@ def _render_with_question(snapshot: Path, when: str) -> None:
 
 
 @native
-@pytest.mark.parametrize("when", ["start", "render", "hang"])
+@pytest.mark.parametrize("when", ["render", "hang"])
 def test_native_question_is_named_and_excel_does_not_stay(monkeypatch, tmp_path, when) -> None:
     monkeypatch.setattr(render_process, "_timeouts_in_a_row", 0)
     snapshot = create_workbook(tmp_path / "synthetic.xlsx")

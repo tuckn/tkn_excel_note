@@ -65,12 +65,13 @@ def desktop(monkeypatch):
 
 def test_thread_moves_to_the_hidden_desktop_and_back(desktop) -> None:
     api = desktop(FakeDesktopApi())
-    with excel_render._hidden_desktop():
+    with excel_render._hidden_desktop() as name:
         assert api.calls == [
             ("get", 7),
-            ("create", hidden_desktop_name(), excel_render.HIDDEN_DESKTOP_ACCESS),
+            ("create", name, excel_render.HIDDEN_DESKTOP_ACCESS),
             ("set", HIDDEN),
         ]
+        assert name.startswith(hidden_desktop_name() + "-")
     assert api.calls[3:] == [("set", ORIGINAL), ("close", HIDDEN)]
     # Never the right to switch the desktop the user sees.
     assert not excel_render.HIDDEN_DESKTOP_ACCESS & 0x0100
@@ -90,22 +91,18 @@ def test_handle_stays_open_while_the_thread_cannot_move_back(desktop) -> None:
     assert api.calls[-1] == ("set", ORIGINAL)
 
 
-def test_rendering_goes_on_visibly_when_the_thread_cannot_move(desktop, caplog) -> None:
+def test_rendering_stops_when_the_thread_cannot_move(desktop) -> None:
     api = desktop(FakeDesktopApi(moves=(False,)))
-    ran = []
-    with caplog.at_level("INFO"), excel_render._hidden_desktop():
-        ran.append(True)
-    assert ran and api.calls[-2:] == [("set", HIDDEN), ("close", HIDDEN)]
-    assert "progress window may appear" in caplog.text
+    with pytest.raises(excel_render.ContextError, match="Could not enter"), excel_render._hidden_desktop():
+        pytest.fail("rendering must not start")
+    assert api.calls[-2:] == [("set", HIDDEN), ("close", HIDDEN)]
 
 
-def test_rendering_goes_on_visibly_without_a_hidden_desktop(desktop, caplog) -> None:
+def test_rendering_stops_without_a_hidden_desktop(desktop) -> None:
     api = desktop(FakeDesktopApi(created=0))
-    ran = []
-    with caplog.at_level("INFO"), excel_render._hidden_desktop():
-        ran.append(True)
-    assert ran and not [call for call in api.calls if call[0] in {"set", "close"}]
-    assert "progress window may appear" in caplog.text
+    with pytest.raises(excel_render.ContextError, match="Could not create"), excel_render._hidden_desktop():
+        pytest.fail("rendering must not start")
+    assert not [call for call in api.calls if call[0] in {"set", "close"}]
 
 
 def test_other_platforms_do_not_touch_desktops(monkeypatch) -> None:
@@ -114,8 +111,8 @@ def test_other_platforms_do_not_touch_desktops(monkeypatch) -> None:
 
     monkeypatch.setattr(excel_render, "_desktop_api", unavailable)
     monkeypatch.setattr(excel_render, "sys", SimpleNamespace(platform="linux"))
-    with excel_render._hidden_desktop():
-        pass
+    with pytest.raises(excel_render.ContextError, match="private Windows desktop"), excel_render._hidden_desktop():
+        pytest.fail("rendering must not start")
 
 
 def test_excel_starts_after_the_thread_moved(monkeypatch) -> None:
@@ -124,7 +121,7 @@ def test_excel_starts_after_the_thread_moved(monkeypatch) -> None:
     @contextlib.contextmanager
     def hidden():
         events.append("hidden")
-        yield
+        yield "private"
         events.append("back")
 
     sheet = SimpleNamespace()
@@ -146,6 +143,9 @@ def test_excel_starts_after_the_thread_moved(monkeypatch) -> None:
         return pythoncom if name == "pythoncom" else client
 
     monkeypatch.setattr(excel_render, "_hidden_desktop", hidden)
+    monkeypatch.setattr(excel_render, "process_ids", frozenset)
+    monkeypatch.setattr(excel_render, "excel_started", lambda *args: SimpleNamespace())
+    monkeypatch.setattr(excel_render, "leave_excel", lambda excel: None)
     monkeypatch.setattr(excel_render.importlib, "import_module", import_module)
     monkeypatch.setattr(excel_render.os, "name", "nt")
     with excel_render.worksheet_snapshot(Path("snapshot.xlsx"), "Data") as ws:
@@ -306,25 +306,20 @@ def in_new_process(function, *args):
         return pool.submit(function, *args).result()
 
 
-def excel_on_screen(workbook: Path, hidden: bool) -> bool:
-    if not hidden:
-        excel_render._hidden_desktop = contextlib.nullcontext
+def excel_on_screen(workbook: Path) -> bool:
     with excel_render.worksheet_snapshot(workbook, "Data") as ws:
         # EnumWindows also lists hidden windows, but only on the caller's desktop.
         return int(ws.Application.Hwnd) in windows_on_screen()
 
 
-def cover(data: bytes, hidden: bool) -> bytes:
-    if not hidden:
-        excel_render._hidden_desktop = contextlib.nullcontext
+def cover(data: bytes) -> bytes:
     return render_cover(data, ".xlsx", "Data", "A1:Q50", 600)
 
 
 @native
-def test_native_excel_is_off_screen_and_draws_the_same_cover(tmp_path) -> None:
+def test_native_excel_is_off_screen_and_draws_a_cover(tmp_path) -> None:
     workbook = create_workbook(tmp_path / "synthetic.xlsx")
     data = workbook.read_bytes()
-    assert in_new_process(excel_on_screen, workbook, True) is False
-    assert in_new_process(excel_on_screen, workbook, False) is True
-    assert in_new_process(cover, data, True) == in_new_process(cover, data, False)
+    assert in_new_process(excel_on_screen, workbook) is False
+    assert in_new_process(cover, data)
     assert workbook.read_bytes() == data

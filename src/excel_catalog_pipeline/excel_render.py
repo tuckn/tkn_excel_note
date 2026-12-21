@@ -16,16 +16,14 @@ from pathlib import Path
 from typing import Any
 
 from .context_source import ContextError
-from .excel_windows import hidden_desktop_name, open_titles, quoted
+from .excel_windows import new_hidden_desktop_name, open_titles, quoted
 from .render_process import (
     ExcelProcess,
     end_excel,
     excel_outcome,
     excel_started,
-    find_excel,
     leave_excel,
-    processes_on,
-    report_found,
+    process_ids,
 )
 
 # Excel refuses calls from other programs while it shows a question: RPC_E_CALL_REJECTED,
@@ -71,39 +69,38 @@ def _desktop_api() -> tuple[Any, Any]:
 
 
 @contextmanager
-def _hidden_desktop() -> Iterator[None]:
+def _hidden_desktop() -> Iterator[str]:
     """Move this thread to the hidden desktop while it starts and drives Excel.
 
     Excel shows a "Publishing..." progress window during each PDF export even when it
     is hidden itself; on this desktop both stay off screen.
 
     COM starts Excel on the desktop of the thread that creates it. A thread that
-    already owns windows cannot move; Excel then starts as before and its progress
-    window may appear.
+    already owns windows cannot move; in that case rendering must not start.
     """
     if sys.platform != "win32":
-        yield
-        return
+        raise ContextError("A private Windows desktop is required for Excel rendering.")
     try:
         user32, kernel32 = _desktop_api()
-    except (AttributeError, OSError):
-        yield
-        return
+    except (AttributeError, OSError) as exc:
+        raise ContextError("Could not access the private desktop for Excel rendering.") from exc
     original = user32.GetThreadDesktop(kernel32.GetCurrentThreadId())
-    name = hidden_desktop_name()
+    name = new_hidden_desktop_name()
     desktop = user32.CreateDesktopW(name, None, None, 0, HIDDEN_DESKTOP_ACCESS, None)
     if not desktop:
-        _not_hidden("create the hidden desktop", ctypes.get_last_error())
-        yield
-        return
+        raise ContextError(
+            f"Could not create the private desktop (Windows error {ctypes.get_last_error()}); "
+            "Excel rendering was not started."
+        )
     if not original or not user32.SetThreadDesktop(desktop):
         error = ctypes.get_last_error()
         user32.CloseDesktop(desktop)
-        _not_hidden("move to the hidden desktop", error)
-        yield
-        return
+        raise ContextError(
+            f"Could not enter the private desktop (Windows error {error}); "
+            "Excel rendering was not started."
+        )
     try:
-        yield
+        yield name
     finally:
         # COM can keep its own window on this thread after Excel quits. The thread then
         # cannot move back and stays on the hidden desktop, so its handle stays open.
@@ -111,18 +108,12 @@ def _hidden_desktop() -> Iterator[None]:
             user32.CloseDesktop(desktop)
 
 
-def _not_hidden(step: str, error: int) -> None:
-    logging.getLogger(__name__).info(
-        "Could not %s (Windows error %d); Excel's progress window may appear.", step, error
-    )
-
-
 @contextmanager
 def workbook_snapshot(snapshot: Path) -> Iterator[Any]:
     if os.name != "nt":
         raise ContextError("Sheet rendering requires Windows and installed desktop Microsoft Excel")
     # Importing pythoncom gives this thread a COM window, after which it cannot move.
-    with _hidden_desktop(), _excel_session(snapshot) as workbook:
+    with _hidden_desktop() as desktop, _excel_session(snapshot, desktop) as workbook:
         yield workbook
 
 
@@ -135,7 +126,7 @@ def worksheet_snapshot(snapshot: Path, sheet: str) -> Iterator[Any]:
 
 
 @contextmanager
-def _excel_session(snapshot: Path) -> Iterator[Any]:
+def _excel_session(snapshot: Path, desktop: str) -> Iterator[Any]:
     try:
         pythoncom = importlib.import_module("pythoncom")
         client = importlib.import_module("win32com.client")
@@ -145,12 +136,30 @@ def _excel_session(snapshot: Path) -> Iterator[Any]:
         ) from exc
     app = workbook = excel = None
     failed = True
-    earlier = processes_on(hidden_desktop_name())
     pythoncom.CoInitialize()
     try:
-        app = client.DispatchEx("Excel.Application")
-        # Lets this instance, and only this one, be stopped when it does not quit.
-        excel = excel_started(app, earlier)
+        earlier = process_ids()
+        try:
+            candidate = client.DispatchEx("Excel.Application")
+        except Exception as exc:
+            raise ContextError(
+                "Could not start and verify Excel. An unverified Excel instance may still be running."
+            ) from exc
+        try:
+            excel = excel_started(candidate, earlier, desktop)
+        except OSError as exc:
+            raise ContextError(
+                "Could not verify the Excel instance on the private desktop. "
+                "Rendering stopped without closing it; it may still be running."
+            ) from exc
+        if excel is None:
+            logging.getLogger(__name__).warning("Excel instance verification failed; not closing it.")
+            raise ContextError(
+                "Could not verify a newly started Excel on the private desktop. "
+                "Rendering stopped without closing the unverified Excel; it may still be running."
+            )
+        app = candidate
+        logging.getLogger(__name__).info("Verified a new Excel instance on the private desktop.")
         app.Visible = False
         app.DisplayAlerts = False
         app.EnableEvents = False
@@ -172,14 +181,17 @@ def _excel_session(snapshot: Path) -> Iterator[Any]:
     except ContextError:
         raise
     except Exception as exc:
-        excel = excel or report_found(find_excel(hidden_desktop_name(), earlier))
         # The error does not tell: setting a property that Excel refuses raises
         # AttributeError, and a short refusal only means that Excel was busy. Nor does a
         # window alone, as Excel also shows its progress in one.
         refused = isinstance(exc, ExcelRefusedError) or (app is not None and keeps_refusing(app))
-        titles = [] if excel is None else open_titles(excel.pid, hidden_desktop_name())
-        # Without `app`, Excel did not start far enough to be asked.
-        if not refused and not (app is None and titles):
+        titles: list[str] = []
+        if refused and excel is not None:
+            try:
+                titles = open_titles(excel.pid, desktop)
+            except OSError as window_error:
+                logging.getLogger(__name__).warning("Could not inspect Excel windows: %s", window_error)
+        if not refused:
             raise
         outcome = "unknown" if excel is None else end_excel(excel)
         app = workbook = excel = None
@@ -248,9 +260,13 @@ def _quit(app: Any, workbook: Any, excel: ExcelProcess | None, *, failed: bool) 
         error = exc
     if excel is not None:
         if accepted:
+            logging.getLogger(__name__).info("Requested the verified Excel instance to quit.")
             leave_excel(excel)
-        elif end_excel(excel) != "running":
-            error = None
+        else:
+            outcome = end_excel(excel)
+            logging.getLogger(__name__).info("Verified Excel cleanup: %s.", outcome)
+            if outcome != "running":
+                error = None
     if error is None:
         return
     if not failed:

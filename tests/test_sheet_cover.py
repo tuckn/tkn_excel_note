@@ -534,6 +534,9 @@ def test_isolated_excel_session_closes_only_its_workbook_on_failure(monkeypatch)
         lambda name: pythoncom if name == "pythoncom" else client,
     )
     monkeypatch.setattr(excel_render.os, "name", "nt")
+    monkeypatch.setattr(excel_render, "process_ids", frozenset)
+    monkeypatch.setattr(excel_render, "excel_started", lambda *args: SimpleNamespace())
+    monkeypatch.setattr(excel_render, "leave_excel", lambda excel: None)
     with (
         pytest.raises(RuntimeError),
         excel_render.worksheet_snapshot(Path("snapshot.xlsx"), "Data"),
