@@ -1,7 +1,7 @@
 # 設定リファレンス
 
 `tkn-excel-note` の設定ファイルの場所、読み込む順序、すべての設定キーと既定値をまとめます。
-初めて設定ファイルを作る手順は、[README の「設定ファイルを作る」](../../README.md#41-設定ファイルを作る)を参照してください。
+初めて設定ファイルを作る手順は、「[設定ファイルを作る](../guides/sync.md#設定ファイルを作る)」を参照してください。
 
 ## 設定ファイルの場所と優先順位
 
@@ -220,6 +220,14 @@ genai_profiles:
 Copilot CLI は 1.0.105 以降が対象で、廃止された `--no-remote` を渡さず `--sync-session=off` を使用します。
 
 使い方は「[AI によるシート説明とブック要約](../guides/sheet-content.md)」を参照してください。
+
+名前の似た設定が3つあります。それぞれ、選ぶものが違います。
+
+| 種類 | 設定する場所 | 選ぶもの | その実行だけ変える方法 |
+| --- | --- | --- | --- |
+| 文章の profile | `generation.prompt_profile`、または generator の `prompt_profile` | 説明の構成と言語（既定 `default-ja`、英語は `default-en`） | `--profile <名前>` |
+| AI 接続 profile | `generation.genai_profile`、または generator の `genai_profile` | AI の接続先・モデル・認証（`genai_profiles` に定義） | `--generator <id>` で別の generator を選ぶ |
+| ノートのテンプレート | `sources.<id>.notes.template` | 代理ノートの Frontmatter と本文の枠（既定 `tkn-obsidian-v1`） | なし |
 
 ### 失敗した呼び出しのやり直し
 

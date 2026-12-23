@@ -2,7 +2,7 @@
 
 `export` で書き出す Markdown と、同期で作成する代理ノートの Frontmatter・本文の構成を定義します。
 ノートを読み取るスクリプトや Obsidian の Bases を作るときに参照してください。
-使い方は [README](../../README.md) を参照してください。
+使い方は「[ブックを Markdown に書き出す](../guides/export.md)」と「[フォルダを継続的に同期する](../guides/sync.md)」を参照してください。
 
 ## 書き出しと代理ノートの違い
 

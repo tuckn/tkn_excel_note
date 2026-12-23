@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- README を、AI エージェントに頼む人に向けて組み直した。頼めること、Skill `use-excel-notes` への頼み方と頼んだ後に起きること、CLI の説明、導入と更新の順に並べ、設定項目ごとにどの工程が変わるかを示した。CLI と Skill の動きは変わらない。
+- インストールと更新の手順を、リポジトリを取得せずに済む `uv tool install git+https://github.com/tuckn/tkn_excel_note` に改め、Skill を AI エージェントの置き場所へ写す手順を加えた。
+- README にあった `export` と同期（`pull`・`push`）の詳しい手順を、`docs/guides/export.md` と `docs/guides/sync.md` に移した。README の節へのリンクを保存している場合は、リンク先を変える。
+- README とガイドのコマンド例、README の設定項目の既定値、文書間のリンクが実装と合うことを、テスト（`tests/test_docs.py`）で確かめるようにした。
+
 ## 6.1.0 - 2026-12-21
 
 - 設定の `schema_version` の誤りか、知らない項目で止まったとき、結果に `config_errors` を加えた。理由（`code`）、設定ファイル（`path`）、知らない項目の名前（`key`）、読める版の範囲（`supported_schema_versions`）を、エラーの文を読み解かずに確かめられる。`message` と終了コード（3）は変わらない。

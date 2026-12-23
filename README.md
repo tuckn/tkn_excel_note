@@ -1,34 +1,51 @@
-# Tkn Excel Note — Excel ブックを Markdown ノートにする CLI
+# Tkn Excel Note — Excel ブックの内容を、検索や AI への質問に使える Markdown ノートにする
 
-`tkn-excel-note` は、Excel ブック（`.xlsx` / `.xlsm`）を、Frontmatter 付きの Markdown に変換するコマンドラインツールです。
-セルの値や数式に加えて、図形・矢印・テキストボックスで描いたシートも、生成 AI で画像として読み取り、文章で説明できます。
-Obsidian などのノート、全文検索、RAG（検索結果を生成 AI の入力に使う仕組み）から Excel の内容を参照しやすくすることが目的です。
+Excel ブック（`.xlsx` / `.xlsm`）について AI エージェントに質問したり、ブックを Markdown ノートにするよう頼んだりできます。
+セルの値や数式のほか、図形・矢印・テキストボックスで描いたシートも、画像として AI に読ませて文章で説明できます。
+できたノートは Frontmatter 付きの Markdown なので、Obsidian や全文検索、RAG（検索結果を生成 AI の入力に使う仕組み）からも使えます。
 
-初めて使う場合は、「[これは何か](#1-これは何か)」から「[1つのブックを Markdown にする](#3-1つのブックを-markdown-にする)」までを順に読んでください。
-フォルダを継続的に同期する場合は、続けて「[フォルダを継続的に同期する](#4-フォルダを継続的に同期する)」を読みます。
-「[コマンド一覧](#5-コマンド一覧)」以降は、必要になったときに参照する内容です。
+このリポジトリは、次の2つの組です。
 
-## 1. これは何か
+- Skill `use-excel-notes`：Claude Code・Codex などの AI エージェントが従う手順です。
+- CLI `tkn-excel-note`：ブックを読み、ノートを書くコマンドです。AI エージェントが Skill の手順に従って動かします。
 
-| 目的 | コマンド | AI を呼ぶ回数（1冊・初回） | 時間の目安 | 向いている場面 |
-| --- | --- | --- | --- | --- |
-| 文字の抽出 | `export` | 0回 | 文字の読み取りと書き込みにかかる時間 | セル番地や用語を検索する |
-| 概要の把握 | `export --mode overview` | 1回 | 1冊30〜80秒（2〜13シートの3冊での実測） | 数十冊の目的を見比べ、詳しく読むものを選ぶ |
-| 文脈の完全な把握 | `export --mode full` または `export --context` | 対象シートごとに1回＋ブック要約1回 | 13シートの例で約430秒。設計書の利用例では1冊800〜2,500秒 | 図や表の意味をシートごとに確かめ、レビューする |
+初めて使う場合は、「[できること](#1-できること)」を読んで用途に合うかを確かめてから、「[導入と更新](#4-導入と更新)」へ進んでください。
+導入が済んだら、「[Skill の使い方](#2-skill-の使い方)」を読めば頼めます。
+「[CLI の説明](#3-cli-の説明)」と、「[対応範囲と制限](#5-対応範囲と制限)」以降は、必要になったときに参照する内容です。
 
-呼び出し回数は失敗時のやり直しを除きます。保存した説明をすべて再利用できれば、どのモードでも0回です。
+## 1. できること
+
+| 頼めること | 得られるもの | CLI が AI を呼ぶ回数（1冊・初回） | 時間の目安 |
+| --- | --- | --- | --- |
+| ブックの内容について質問する | セルの値、AI の説明、推測を分けた答え | 0回。図や配置の意味が要るときは、そのシートごとに1回とブック要約に1回 | 下の行のうち、答えに要る処理の時間 |
+| ブックを Markdown にする | セル位置付きの値・数式・図形の文字・コメントのノート | 0回 | 文字の読み取りと書き込みにかかる時間 |
+| 何冊もあるブックから、読むものを選ぶ | 1冊ごとの概要と、一覧 `excel-overview.md` | 1回 | 1冊30〜80秒（2〜13シートの3冊での実測） |
+| 図・配置・色の意味まで説明する | シートごとの説明と、ブック全体の要約 | 対象シートごとに1回とブック要約に1回 | 13シートの例で約430秒。設計書の利用例では1冊800〜2,500秒 |
+| 決まったフォルダのブックを、ノートで管理し続ける | ブックごとの代理ノート。変更のないシートの説明は再利用 | 0回。説明も付けるときは上の行と同じ | 上の行と同じ |
+
+回数は、失敗したときのやり直しを除きます。保存した説明をすべて再利用できれば0回です。
 時間は、AI の接続先とモデル、シートの数、図のあるシートの数で変わります。
 
 ### 1.1. 得られる結果の例
 
-次は、手順書をシート上の図形で描いたブックを、AI の説明付きで書き出した例です。
-内容は架空の説明例で、Frontmatter と本文の一部を省略しています。
+次は、手順書をシート上の図形で描いたブックについて質問した例です。
+内容は架空です。
 
-```shell
-tkn-excel-note export "C:\path\to\移行手順.xlsx" --context
+```text
+あなた：
+「移行手順.xlsx」で、切り替えの日はいつ？ 検証に失敗したらどうする？
+
+AI エージェント：
+切り替えの日は 2026-10-07 です。
+- セルの値：「手順」シートの D2。2026-09-30 が取り消され、赤字で 2026-10-07 と書かれています。
+  切り替えの時刻は、B4 に「未確定」とあります。
+
+検証に失敗したら、切り替えに進まず、事前準備へ戻ります。
+- AI の説明：「手順」シートの説明（2026-10-01 に生成。今のブックに対応）。
 ```
 
-同じフォルダに `移行手順.xlsx.md` が作成されます。
+答えの元になるノートは、次のような Markdown です。
+Frontmatter と本文の一部を省略しています。
 
 ```markdown
 ---
@@ -36,12 +53,9 @@ type: ExcelExport
 schemaVersion: "3.0"
 title: 移行手順
 author: Example User
-lastModifiedBy: Example Editor
 sourceFileName: 移行手順.xlsx
-sourceFullPath: 'C:\path\to\移行手順.xlsx'
 sourceModified: "2026-09-30T18:20:00+09:00"
 generatedAt: "2026-10-01T03:00:00.123456+00:00"
-generationMethod: context
 contextStatus: current
 ---
 
@@ -56,7 +70,6 @@ contextStatus: current
 ## ブック要約
 
 旧ファイルサーバーから新ストレージへ移行する手順と、切り戻しの判断基準をまとめたブックです。
-「手順」シートの作業順序と、「判定表」シートの判断基準で構成されています。
 
 ## シート
 
@@ -72,383 +85,341 @@ contextStatus: current
 - B2:C2: 移行手順 | D2: ~~2026-09-30~~ {color:FF0000}2026-10-07{/color}
 - B4: ==未確定：切り替えの時刻==
 - Shape at C5: データ複製（差分同期を2回実施）
-- Image at H30:L42
 - Connector: データ複製（差分同期を2回実施） → 検証
-- Thread at D2 [resolved]: Example Reviewer (2026-09-29T01:15Z): 実施日を確認してください
-  Reply: Example User (2026-09-30T00:02Z): 1週間延期しました
-
 ```
 
-文字の抽出モード（`export` の既定）では、AI を使わずに表示中のシートの「Extracted Text」（セル位置付きの値・数式・図形の文字・コメント、取り消し線・赤の文字・黄色の塗りの印、Excel のテーブル）と「Workbook Map」（シートごとの範囲や図形数の表）を書き出します。非表示シートはWorkbook Mapに状態を示し、内容は既定では抽出しません。`pull` も同じ既定動作です。
+「Workbook Map」はシートごとの範囲と図形などの数の表、「Extracted Text」は AI を使わずに抽出した文字です。
+「ブック要約」と「シート要約」は、AI の説明を付けたときだけ入ります。
+記号の意味と全項目は「[ノートの形式](docs/reference/note-format.md)」にあります。
 
-### 1.2. 2つの使い方
+### 1.2. 対象範囲と、頼む前に知っておくこと
 
-用途に応じて、次の2つの方法を使い分けます。
+> [!IMPORTANT]
+> シートの説明や概要を作ると、シートの画像、抽出した文字、文書プロパティの一部などを、設定した AI の接続先へ送ります。接続先によっては、費用や利用枠を消費します。
+> 質問に答えるときは、AI エージェント自身もノートの本文を読みます。その内容は、使っている AI エージェントのサービスにも渡ります。
+> 社外に出せないブックを扱う前に、両方の送信先を確かめてください。
 
-| 使い方 | コマンド | 向いている用途 | 出力 |
-| --- | --- | --- | --- |
-| 書き出し | `export` | 1つのブックやフォルダを、その場で Markdown にする | 各ブックの隣（または `--output-dir` のフォルダ）の `<ファイル名>.md`（`type: ExcelExport`） |
-| 同期 | `pull` / `push` | 決まったフォルダのブックを、ノートとして継続的に管理する | ノート用フォルダの代理ノート（`type: Excel`） |
+- 元のブックは書き換えません。例外は、ノートで直した文書プロパティをブックへ反映するよう頼んだときと、ブックに固定 ID を付けるよう頼んだときです。どちらも、先に変更予定が示され、書き換える前にブックの控えを取ります。
+- セルの値・書式・数式の編集と、Excel ファイルの新規作成は対象外です。
+- 読むのは、保存済みの内容です。Excel で開いたまま保存していない編集は読みません。数式は再計算せず、保存されている値を使います。
+- 非表示のシートは、シート名を指定して頼んだときだけ読みます。
+- AI の説明は解釈を含みます。小さな文字や矢印の接続先は読み違えることがあるため、重要な箇所は元のシートと見比べてください。
 
-書き出しは、実行のたびに新しい Markdown を作ります。
-概要とシートの説明は、内容と生成条件が同じなら保存済みの答えを再利用します。
+ほかの制限は「[対応範囲と制限](#5-対応範囲と制限)」にあります。
 
-同期では、Excel の更新をノートへ取り込み（`pull`）、ノートの Frontmatter の編集を Excel の文書プロパティへ反映します（`push`）。
-変更のないシートの AI 説明は再利用します。
-どちらの方向でも、Excel が原本です。
-セルや図形の内容を Markdown から Excel へ書き戻すことはできません。
-
-### 1.3. 用語
+### 1.3. 用語と全体像
 
 | 用語 | 意味 |
 | --- | --- |
-| 代理ノート | 同期で作成・更新する Markdown ノートです。1つのブックに1つのノートが対応します。 |
-| source | 入力フォルダと代理ノートの保存先を組にした同期対象です。設定ファイルの `sources.<id>` に定義し、`--source <id>` で選びます。 |
-| 同期記録 | ブックとノートの対応と、前回両者が一致した値を保存したファイル（`sync-state.json`）です。変更の方向を判定するために使います。 |
-| context | AI が生成するシートごとの説明（シート説明）と、ブック全体の説明（ブック要約）です。`--context` を指定したときだけ生成します。 |
-| generator | AI の接続先・文章の profile・補足文の組に名前を付けた設定です。`--generator <id>` で切り替えます。 |
+| 代理ノート | 登録したフォルダのブックに、1冊に1つずつ対応する Markdown ノートです。ブックが新しくなると、差分を取り込んで更新します。 |
+| source | ブックのフォルダと、代理ノートの保存先の組です。設定ファイルに名前（source ID）を付けて登録します。 |
+| 書き出し | source に登録していないブックを、独立した Markdown にすることです。更新は、もう一度書き出して行います。 |
+| シート説明・ブック要約 | シートの画像と文字から、AI が書いた文章です。CLI のオプションや設定では context と呼びます。 |
 
-出力の形を選ぶ設定は、次の3つです。
-
-| 種類 | 設定する場所 | 選ぶもの | その実行だけ変える方法 |
-| --- | --- | --- | --- |
-| 文章の profile | `generation.prompt_profile`、または generator の `prompt_profile` | context の構成と言語（既定 `default-ja`、英語は `default-en`） | `--profile <名前>` |
-| AI 接続 profile | `generation.genai_profile`、または generator の `genai_profile` | AI の接続先・モデル・認証（この CLI の `genai_profiles` に定義） | `--generator <id>` で別の generator を選ぶ |
-| ノートのテンプレート | `sources.<id>.notes.template` | 代理ノートの Frontmatter と本文の枠（既定 `tkn-obsidian-v1`） | なし |
-
-### 1.4. 全体像
-
-長方形は処理、円筒形はデータ、六角形は外部の AI サービスを表します。
-破線は、`--context` を指定したときだけ使う経路です。
+次の図は、ブックがノートになり、答えに使われるまでのデータの流れです。
+長方形は処理、円筒形はデータ、六角形は AI を表します。
+破線は、図や配置の意味が要るときだけ通る経路です。
 
 ```mermaid
 flowchart LR
-    book[("Excel ブック<br/>（原本）")]
-    export["export<br/>書き出す"]
-    exported[("書き出した Markdown<br/>type: ExcelExport")]
-    pull["pull<br/>Excel の更新を取り込む"]
-    note[("代理ノート<br/>type: Excel")]
-    push["push<br/>Frontmatter を反映する"]
-    ai{{"生成 AI<br/>GenAI Bridge 経由"}}
+    book[("Excel ブック（原本）")]
+    pull["pull：代理ノートを作る・更新する"]
+    export["export：書き出す"]
+    note[("代理ノート")]
+    exported[("書き出した Markdown")]
+    vision{{"画像を読む AI"}}
+    agent{{"AI エージェント"}}
+    answer[("答え")]
 
-    book --> export --> exported
-    book --> pull --> note
-    note -->|Frontmatter の編集| push
-    push -->|文書プロパティだけを更新| book
-    export -.->|シート画像・抽出文字| ai
-    pull -.->|シート画像・抽出文字| ai
+    book -->|source の中| pull --> note
+    book -->|source の外| export --> exported
+    pull <-.->|画像・文字と説明| vision
+    export <-.->|画像・文字と説明| vision
+    note --> agent
+    exported --> agent
+    agent --> answer
 ```
 
-AI の呼び出しは、画像対応モデルへの接続を共通化するライブラリ [GenAI Bridge](https://github.com/tuckn/tkn_genai_bridge)（`tkn_genai_bridge`）を通して行います。
-接続先・モデル・認証は、GenAI Bridge の共有設定ではなく、この CLI の設定ファイルの `genai_profiles` で管理します（「[AI 接続を準備する](#23-ai-接続を準備する--context-を使う場合)」）。
+どちらの経路でも、Excel ブックが原本です。
 
-## 2. セットアップ
+## 2. Skill の使い方
 
-### 2.1. 前提
+### 2.1. 頼み方
 
-使う機能によって、必要な環境が異なります。
+コマンドを覚える必要はありません。AI エージェントに、日常の言葉で頼みます。
 
-| 使う機能 | 必要なもの |
+| したいこと | 依頼文の例 |
 | --- | --- |
-| AI を使わない書き出し・同期 | Python 3.11 以降、[uv](https://docs.astral.sh/uv/) |
-| `--context`（AI による説明の生成） | 上記に加えて、Windows、デスクトップ版 Microsoft Excel、GenAI Bridge で設定した画像対応の AI 接続先 |
-| `--cover sheet`（シート画像のカバー） | 上記の Python・uv に加えて、Windows、デスクトップ版 Microsoft Excel |
+| 内容について質問する | 「`C:\path\to\移行手順.xlsx` で、切り替えの判断基準は何？」 |
+| 登録したフォルダのブックを探す | 「ストレージの比較をまとめた Excel はどれ？ 結論も教えて」 |
+| 数値を集計する | 「`売上.xlsx` の月別シートから、四半期ごとの合計を出して」 |
+| Markdown にする | 「`C:\path\to\books` のブックを Markdown にして、`C:\path\to\notes` に置いて」 |
+| 読むブックを選ぶ | 「`C:\path\to\books` のブックの概要を作って、移行に関係するものを選んで」 |
+| 図の意味を説明する | 「`構成図.xlsx` の『全体構成』シートの図を説明して」 |
+| 文書プロパティを直す | 「代理ノートで直したタイトルとキーワードを、ブックに反映して」 |
 
-`--context` と `--cover sheet` 以外の処理は、ブックのファイルを直接読み取るため、Excel を起動しません。
-動作確認は Windows で行っています。
-Windows 以外での動作は未検証です。
+頼むときに、次のことを伝えると、確認の往復が減ります。
 
-### 2.2. インストール
+- ブックのパスか名前。登録したフォルダのブックなら、内容の手がかりだけでも探せます。
+- 見てほしいシートの名前。非表示のシートは、名前を伝えたときだけ読みます。
+- Markdown の置き場所。伝えなければ、AI エージェントが作業ファイルの置き場所を選びます。
+- ブックから読み取れない背景や社内用語。説明を作る AI に、補足文として渡せます。
 
-ターミナルでリポジトリのフォルダへ移動し、CLI をインストールします。
-依存ライブラリの GenAI Bridge は、インストール時に GitHub から取得します。
+### 2.2. 頼んだ後に起きること
+
+次の順に進みます。
+「担当」が CLI の工程は、AI の判断を挟まずに処理します。
+
+| 順序 | 起きること | 担当 | あなたが確かめること |
+| --- | --- | --- | --- |
+| 1 | 設定を読み、ブックが登録したフォルダの中か外かを見分けます。 | AI エージェントと CLI | 候補のブックが複数あれば、どれかを答えます。 |
+| 2 | 中なら、ブックより古い代理ノートを更新します。ノートがなければ作ります。外なら、Markdown に書き出します。どちらも AI は使いません。 | CLI | なし |
+| 3 | 表示中のシートだけを対象に、質問に関わる部分を読みます。 | AI エージェント | なし |
+| 4 | 図・配置・色の意味が要るのに説明がない、または古いときは、シートを画像にして AI に説明を書かせます。 | CLI と画像を読む AI | ブックの全シートか複数のブックが対象なら、対象と見込みの時間を見て、進めてよいかを答えます。 |
+| 5 | 数値はセルの値から計算し、出典を分けて答えます。 | AI エージェント | AI の説明や推測に基づく部分は、重要なら元のシートと見比べます。 |
+
+次の処理は、頼んだときだけ行います。
+`push`・`adopt`・`delete-notes` では、AI エージェントが先に変更予定を示します。
+
+| 処理 | 変わるもの |
+| --- | --- |
+| 文書プロパティの反映（`push`） | ブックのタイトル・件名・作成者・キーワード・分類・コメントです。頼めば、ブックの名前の変更・移動もできます。 |
+| 固定 ID の付与（`adopt`） | ブックに、移動や名前変更を追跡するための ID を書き込みます。 |
+| 不要なノートの削除（`delete-notes`） | 元のブックがなくなった代理ノートを、控えを取ってから消します。ブックは消しません。 |
+| 説明の作り直し | 手直しした説明や、保存済みの説明を、新しいもので置き換えます。 |
+
+途中で失敗しても、完了したシートの説明は残ります。
+原因を直してからもう一度頼むと、残りのシートから続けます。
+AI エージェントと CLI の細かいやり取りは、[Skill の説明](skills/use-excel-notes/README.md)の図で確かめられます。
+
+### 2.3. 設定で変えられること
+
+設定ファイル `~/.tkn/excel_note/config.yaml` で、次のことを変えられます。
+自分で書き換えても、「説明の言語を英語にして」のように AI エージェントに頼んでもかまいません。
+
+| 変えたいこと | 設定項目 | 既定値 | 変わる工程と影響 |
+| --- | --- | --- | --- |
+| 管理するブックのフォルダ | `sources.<id>.workbooks.dir` | なし（必須） | 工程1で「登録したフォルダの中」と見分ける範囲が変わります。 |
+| サブフォルダも管理するか | `sources.<id>.workbooks.recursive` | `false` | `true` にすると、サブフォルダのブックも工程2の対象にし、同じフォルダ構成でノートを作ります。 |
+| 代理ノートの保存先 | `sources.<id>.notes.dir` | なし（必須） | 工程2でノートを書く場所です。Obsidian の Vault の中も指定できます。 |
+| キーワードと分類の書き方 | `sources.<id>.notes.frontmatter_term_format` | `obsidian-link` | 工程2で、`[[...]]` のリンクにするか、`plain` で通常の文字列にするかが変わります。 |
+| 代理ノートに入れる文字の量 | `sync.max_extracted_text_chars` | `12000` | 工程2で、1シートあたりの文字数の上限になります。超えた分は末尾を省きます。書き出しには適用しません。 |
+| 説明を書く AI の接続先 | `generation.generators.<id>.genai_profile` | `codex-default` | 工程4の送信先が変わります。接続先やモデルを変えると、次に説明を付けるときに作り直します。 |
+| 説明の構成と言語 | `generation.generators.<id>.prompt_profile` | `default-ja` | 工程4の文章が変わります。英語は `default-en` です。変えると、次に説明を付けるときに作り直します。 |
+| いつも渡す補足文 | `generation.generators.<id>.reference.text` | なし | 工程4で、背景や用語として AI に渡します。変えると、次に説明を付けるときに作り直します。 |
+| 1シートの画像の枚数の上限 | `generation.limits.max_images` | `24` | 工程4で、超えるシートは表を要約するか、写す範囲を広げて減らします。それでも超えれば、そのシートを飛ばします。 |
+| カード表示用の画像の作り方 | `cover.mode` | `auto` | 工程2で作る `cover` 画像です。`sheet` にすると、シートの範囲を Excel で画像にします。 |
+
+今の値は、AI エージェントに「Excel ノートの設定を見せて」と頼むか、`tkn-excel-note config list` で確かめられます。
+ほかの項目と、型・許容値・優先順位は「[設定リファレンス](docs/reference/configuration.md)」にあります。
+
+### 2.4. 代理ノートを読む・書き足す
+
+代理ノートは、Obsidian などで直接開いて使えます。
+
+- 自分の文章は、ツールが管理する範囲（`<!-- excel-catalog:begin ... -->` から `<!-- excel-catalog:end ... -->` まで）の外に書きます。外の文章と、自分で足した Frontmatter の項目は、更新しても残ります。
+- 範囲の中のシート説明を手直しすると、次の説明の生成は、上書きせずに止まります。作り直すときは、置き換えてよいことを伝えて頼みます。
+- Frontmatter の `title`・`subject`・`author`・`keywords`・`categories`・`comments` は、直した後に頼めば、ブックの文書プロパティに反映できます。ブックとノートの両方で同じ項目を変えていた場合は、反映せずに競合として知らせます。
+- `cover` の画像は、Obsidian Bases のカード表示に使えます。
+
+AI の説明が今のブックに対応しているかは、Frontmatter の `contextStatus` で分かります。
+
+| `contextStatus` | 意味 | すること |
+| --- | --- | --- |
+| `not-generated` | 説明をまだ作っていません。 | 要るときに、説明を付けるよう頼みます。 |
+| `current` | すべてのシートの説明が、保存済みのブックに対応しています。内容の正しさを保証するものではありません。 | なし |
+| `partial` | 説明のないシートがあります。 | 要るシートがあれば、名前を伝えて頼みます。 |
+| `stale` | 説明を作った後に、ブックの内容が変わりました。 | 説明を更新するよう頼みます。変わったシートだけを作り直します。 |
+| `unverified` | 手直しなどがあり、ブックとの対応を確かめられません。 | 元のシートと見比べます。 |
+
+同期の手順は「[フォルダを継続的に同期する](docs/guides/sync.md)」、カード表示は「[代理ノートの管理](docs/guides/catalog-operations.md)」にあります。
+
+### 2.5. 定期的に動かす
+
+CLI は、起動したときに一度だけ処理します。フォルダを監視し続ける機能はありません。
+代理ノートをいつも新しくしておきたい場合は、Windows のタスク スケジューラなどから次のコマンドを動かします。
+登録したすべての source を、AI を使わずに更新します。判断が要らないため、AI エージェントを通しません。
 
 ```shell
-cd "C:\path\to\tkn_excel_note"
-uv tool install .
-# 更新時は uv tool install . --reinstall
-tkn-excel-note --version
+tkn-excel-note pull --all-sources
 ```
 
-コマンド名に続けてバージョン番号が表示されれば、インストールは完了です。
-コマンドとオプションの一覧は `tkn-excel-note --help`、各コマンドの詳細は `tkn-excel-note export --help` のように確認できます。
+失敗を知らせる機能はありません。
+次のどちらかで確かめてください。
 
-### 2.3. AI 接続を準備する（概要またはシートの説明を付ける場合）
+- 終了コード：`0` 以外なら、失敗・競合・設定の誤りがあります（「[実行結果の読み方](#34-実行結果の読み方)」）。
+- 実行レポート：`~/.tkn/excel_note/state/runs/<run-id>/` の `summary.json` で、エラーと競合の件数を確かめます。
 
-AI を使わない場合、この手順は不要です。
+> [!NOTE]
+> 同期の記録にはロックがありません。同じ時刻に、別の `pull` や `push` を動かさないでください。
 
-`--context` は、この CLI の `config.yaml` の `genai_profiles` に定義した接続先を使います。
-GenAI Bridge の共有設定は読み込みません。
-既定の接続先 `codex-default` は、ログイン済みの Codex CLI を使います。
-`tkn-excel-note config init` で専用設定を作成し、`genai_profiles` のモデルや実行ファイルを設定します。
-設定項目は、[設定リファレンス](docs/reference/configuration.md#ai-生成の設定)を参照してください。
-GitHub Copilot を使う場合は Copilot CLI 1.0.105 以降が必要です。
-接続先には、画像入力に対応するモデルを指定します。
+`--context` を付けると説明も更新しますが、変わったシートの分だけ AI を呼びます。
+数百冊に説明を付ける場合は、先に「[多数のブックに AI の説明を付ける](docs/guides/bulk-context.md)」を読んでください。
 
-接続先の切り替え方法と、このツール側の設定は「[AI によるシート説明とブック要約](docs/guides/sheet-content.md#準備)」で説明しています。
+## 3. CLI の説明
 
-## 3. 1つのブックを Markdown にする
+### 3.1. CLI の役割
 
-`export` は、設定ファイルを用意せずに使えます。
-Excel で編集中のブックは、先に保存してから実行します。
-保存されていない編集は読み取りません。
+Skill の中で、CLI `tkn-excel-note` は次の処理を受け持ちます。
 
-### 3.1. 最初の書き出し
+- ブックのファイルを直接読み、値・数式・図形の文字・コメントを抽出する。Excel は起動しません。
+- シートを画像にして AI に送り、説明を受け取る。このときだけ、デスクトップ版 Excel を画面に出さずに起動します。
+- ノートを書き、ブックとノートの対応と、再利用する説明を記録する。
 
-まず AI を使わずに書き出し、出力を確認します。
+AI の呼び出しには、接続を共通化するライブラリ [GenAI Bridge](https://github.com/tuckn/tkn_genai_bridge) を使います。
+
+次のような場合は、Skill を通さずに直接動かします。
+
+| 場面 | コマンドの例 |
+| --- | --- |
+| 今の設定を確かめる | `tkn-excel-note config list` |
+| ブックとノートの差を、何も変えずに調べる | `tkn-excel-note status --source library` |
+| 定期的に代理ノートを更新する | `tkn-excel-note pull --all-sources` |
+
+### 3.2. 直接動かす
+
+`export` は、設定ファイルがなくても使えます。
+次のコマンドは、AI を使わずに、ブックと同じフォルダに `book.xlsx.md` を作ります。
 
 ```shell
+tkn-excel-note export "C:\path\to\book.xlsx" --dry-run
 tkn-excel-note export "C:\path\to\book.xlsx"
 ```
 
-ブックと同じフォルダに `book.xlsx.md` が作成されます。
-出力のファイル名は、拡張子を含む元のファイル名に `.md` を付けたものです。
+`--dry-run` は、入力・設定・出力先を確かめるだけです。Excel の起動、AI の呼び出し、ファイルの保存は行いません。
+`status=success` と `exported=1` が表示されれば、成功です。
+既にある Markdown は上書きしません。置き換えるときは `--force` を付けます。
 
-完了すると、標準出力に1行ごとの `key=value` で結果が表示されます。
-`status=success` と `exported=1` が表示されれば、書き出しは成功しています。
-作成した Markdown には、次の内容が入ります。
-
-- Frontmatter：タイトル・作成者・最終更新者（`lastModifiedBy`）などの文書プロパティ、元ファイルのパス、元ファイルの内容のハッシュ値（`sourceSnapshotSha256`）、生成日時。
-- タイトルの下に、AI の説明がなく文字の抽出だけであることを示す1行（`No AI descriptions: …`）。`--context` で書き出した場合は置きません。
-- Workbook Map：シートごとの使用範囲、図形や画像を含む範囲、値のあるセル数、テーブル・図形・画像・グラフの数。
-- Extracted Text：セル位置付きの保存値、数式、読み取れる図形の文字、コメント。数式は再計算しません。
-  - 結合セルは `B2:C2: 移行手順` のように範囲で示します。字下げやタブを残し、画像・グラフの範囲と、両端の分かる線のつながりも示します。
-  - 取り消し線の文字は `~~…~~`、赤の文字は `{color:RRGGBB}…{/color}`、黄色の塗りのセル・図形の文字は `==…==` で示します（セルの一部だけの書式と、図形の中の文字も示します）。ほかの色には、印を付けません。
-  - 赤以外の文字の色も示す場合は `--all-colors` を、印を付けない場合は `--no-marks` を指定します。
-  - Excel のテーブルは、Excel の行番号と列の記号を付けた Markdown の表にします。
-  - スレッド形式のコメントは、書いた人・日時（UTC）・返信・解決済みか（`[resolved]`）を示します。
-  - 形式の詳細は「[ノートの形式](docs/reference/note-format.md)」を参照してください。
-
-出力先を指定する場合は `--output` を使います。
+`pull` は、設定ファイルに登録した source の代理ノートを作り、更新します（「[最初の設定](#43-最初の設定)」）。
 
 ```shell
-tkn-excel-note export "C:\path\to\book.xlsx" --output "C:\path\to\notes\book.md"
+tkn-excel-note pull --source library --dry-run
+tkn-excel-note pull --source library
 ```
 
-ファイル名を既定の `<ファイル名>.md` のまま、別のフォルダに出す場合は `--output-dir` を使います。
-次の例では `C:\path\to\notes\book.xlsx.md` が作成されます。
-フォルダがなければ作成します（`--dry-run` では作成しません）。
-`--output` と `--output-dir` は同時に指定できません。
+どちらも、`--context` を付けると AI の説明を加えます。
+送信する情報と費用の条件は、「[対象範囲と、頼む前に知っておくこと](#12-対象範囲と頼む前に知っておくこと)」と同じです。
 
-```shell
-tkn-excel-note export "C:\path\to\book.xlsx" --output-dir "C:\path\to\notes"
-```
+### 3.3. コマンド一覧
 
-### 3.2. AI による説明を付ける
+| 目的 | コマンド | 詳細 |
+| --- | --- | --- |
+| ブックやフォルダを Markdown に書き出す | `export <ファイルまたはフォルダ> [--mode text/overview/full]`（`--context` は full と同じ） | [ブックを Markdown に書き出す](docs/guides/export.md) |
+| ブックの更新を代理ノートへ取り込む | `pull (--source <id> または --all-sources) [--context]` | [フォルダを継続的に同期する](docs/guides/sync.md#最初の取り込み) |
+| Frontmatter の編集をブックへ反映する | `push --source <id> [--note <ノート>]` | [Frontmatter の変更を Excel に反映する](docs/guides/sync.md#frontmatter-の変更を-excel-に反映する) |
+| 同期の状況を確認する（変更なし） | `status --source <id>` | [状態と次の操作](docs/reference/synchronization.md#状態と次の操作) |
+| ブックのシート名を一覧する（変更なし） | `workbook list-sheets --workbook <パス>` | [対象シートと出力言語を選ぶ](docs/guides/export.md#対象シートと出力言語を選ぶ) |
+| 設定ファイルを作る・有効な設定を見る | `config init` / `config list` | [設定リファレンス](docs/reference/configuration.md) |
+| ブックに固定 ID を付ける | `adopt --source <id>` | [名前変更と移動](docs/reference/synchronization.md#名前変更と移動) |
+| 元のブックがない代理ノートを削除する | `delete-notes --source <id> --note <ノート>` | [代理ノートの管理](docs/guides/catalog-operations.md#元ブックがない代理ノートを削除する) |
 
-`--context` を付けると、シートを画像化して AI で解析し、シート説明とブック要約を Markdown に追加します。
-図形や矢印で描いたフロー図など、セルの値だけでは意味が分からないシートで役立ちます。
-
-> [!IMPORTANT]
-> `--context` は、選択したシートの画像・抽出した文字・配置の情報を、設定した AI 接続先へ送信します。
-> `export` では、最初の実行で「選択したシート数 + 1」回（シートごとに1回とブック要約に1回）AI を呼び出し、接続先によっては費用や利用枠を消費します。
-> 書き出し直すときは、内容の変わっていないシートの説明を再利用し、AI を呼びません（「[書き出し直す](#36-書き出し直す)」）。
-> 送信先と費用の扱いを確認してから実行してください。
-
-最初は `--dry-run` で、入力・設定・出力先を検証します。
-`--dry-run` は Excel の起動、AI の呼び出し、ファイルの保存を行いません。
-
-```shell
-tkn-excel-note export "C:\path\to\book.xlsx" --context --dry-run
-tkn-excel-note export "C:\path\to\book.xlsx" --context
-```
-
-画像化には、デスクトップ版 Excel を裏で起動します。
-ブックの一時コピーを開いて描画するため、元のブックや作業中の Excel は変更しません。
-Excel は画面に映らない専用のデスクトップで起動するため、Excel のウィンドウと PDF 出力の進捗ウィンドウ（「Publishing...」など）は画面に表示されません（「[画像化中の進捗ウィンドウ](docs/guides/sheet-content.md#画像化中の進捗ウィンドウ)」）。
-画像と抽出の根拠データは、Markdown と同じフォルダの `img/` に保存されます。
-Markdown を移動・共有するときは、`img/` も一緒に扱ってください。
-
-既定では、表示中のすべてのワークシートを解析します。
-データの行が50行以上ある表は、AI の入力を減らすため、見出しと最初の10行・最後の3行を画像とセルで送り、残りの行を列ごとの要約にします。取り消し線やコメントなど、要約では失われる内容のある行は、文字で送ります（「[長いデータの表を要約する](docs/guides/sheet-content.md#長いデータの表を要約する)」）。
-1シートの画像が24枚、またはセルが10,000件を超える場合は、さらに短くします。
-それでも上限を超えるシートと、オブジェクトが10,000件を超えるシートは、対象を切り詰めずにそのシートだけを飛ばし、残りのシートの解析を続けます。
-100 MiB を超えるブックは、Excel で開かずに画像なしで解析します。
-上限は設定で変更できます（「[設定リファレンス](docs/reference/configuration.md#ai-生成の設定)」）。
-
-生成した説明には AI の解釈が含まれます。
-小さな文字や矢印の接続先は誤読される場合があるため、重要な箇所は元のシートと見比べてください。
-
-### 3.3. 対象シートと出力言語を選ぶ
-
-`--sheet` で解析するシートを名前で指定できます。
-繰り返し指定でき、非表示のシートも名前を指定すれば解析します。
-シート名は `workbook list-sheets` で確認できます。
-
-```shell
-tkn-excel-note workbook list-sheets --workbook "C:\path\to\book.xlsx"
-tkn-excel-note export "C:\path\to\book.xlsx" --context --sheet "手順" --sheet "判定表"
-```
-
-`--profile` で、説明の構成と言語を選びます。
-既定は日本語の `default-ja` で、英語にする場合は `default-en` を指定します。
-
-```shell
-tkn-excel-note export "C:\path\to\book.xlsx" --context --profile default-en
-```
-
-### 3.4. 補足文を添える
-
-ブックの背景や社内用語など、シートから読み取れない情報を補足文として AI に渡せます。
-`--reference` で文章を直接、`--reference-file` で UTF-8 のファイルを指定します。
-どちらも繰り返し指定でき、併用もできます。
-
-```shell
-tkn-excel-note export "C:\path\to\book.xlsx" --context --reference "移行方式の比較検討メモです。" --reference-file "C:\path\to\background.md"
-```
-
-AI には、Excel の記載を優先し、補足文だけにある事実をブックの記載として書かないよう指示します。
-補足文は、シート説明とブック要約の両方に渡します。
-よく使う補足文は、設定ファイルの generator に保存できます（「[名前付き generator と補足文](docs/reference/configuration.md#名前付き-generator-と補足文)」）。
-
-### 3.5. フォルダをまとめて書き出す
-
-フォルダを指定すると、サブフォルダを含むすべての `.xlsx` / `.xlsm` を書き出します。
-各ブックの隣に `<ファイル名>.md` を作成します。
-Excel の一時ファイル（`~$` で始まるファイル）は対象外です。
-
-```shell
-tkn-excel-note export "C:\path\to\workbooks" --dry-run
-tkn-excel-note export "C:\path\to\workbooks"
-```
-
-フォルダを指定した場合、`--output` は使えません。
-ブックの隣に書けない場合（共有フォルダで、ほかの人が編集中など）は、`--output-dir` で出力先のフォルダを指定します。
-入力フォルダからの相対パスを保ち、`<出力先>\<サブフォルダ>\<ファイル名>.md` に作成します。
-`img/` も、出力先の各 Markdown の隣に作成します。
-
-```shell
-tkn-excel-note export "C:\path\to\workbooks" --output-dir "C:\path\to\notes" --dry-run
-tkn-excel-note export "C:\path\to\workbooks" --output-dir "C:\path\to\notes"
-```
-
-一部のブックで失敗しても、ほかのブックの出力は保存し、失敗したブックを結果の `results` に `export-error` として報告します。
-
-### 3.6. 書き出し直す
-
-既存の Markdown は、既定では上書きしません。
-同じ出力先に書き出し直す場合は `--force` を指定します。
-
-```shell
-tkn-excel-note export "C:\path\to\book.xlsx" --context --force
-```
-
-置き換えは、そのブックのすべての生成が成功した後に行います。
-生成に失敗した場合や、処理中にブックか Markdown が変更された場合は、既存の Markdown を残します。
-`--force` で置き換えても、以前の `img/` の画像は削除しません。
-出力先にある代理ノート（`type: Excel`）は、`--force` を付けても置き換えません。
-
-`--context` で作った説明は、シートごとに保存し、次の書き出しで再利用します。
-`--force` は、出力の上書きを許すだけで、説明を作り直すかどうかには関係しません。
-
-- 内容と生成条件（文章の profile、AI の接続先・モデル、補足文、画像化の設定）が同じシートは、Excel での画像化も AI の呼び出しもしません（結果は `cached`）。条件は `pull` の再利用と同じです（「[source 同期での更新と再利用](docs/guides/sheet-content.md#source-同期での更新と再利用)」）。
-- 再利用の判定に、ブックのパスやファイル名は使いません。文書プロパティや表示の位置だけが違う別の版のブックでも、内容が同じシートは再利用します。
-- 説明は、シートが1枚成功するたびに保存します。途中のシートで失敗した場合は、同じコマンドを再実行すると、成功したシートを再利用して、残りのシートから続けます。出力の Markdown は、すべての生成が成功するまで書きません。
-- 一時的な失敗（手元の入出力や通信の失敗、AI の答えが不完全だった場合）は、間を空けて2回まで自動でやり直します（「[失敗した呼び出しのやり直し](docs/reference/configuration.md#失敗した呼び出しのやり直し)」）。
+`export`・`pull`・`push`・`adopt`・`delete-notes` は、`--dry-run` で変更予定だけを確認できます。
+各コマンドのすべてのオプションは、`tkn-excel-note export --help` のように確認します。
+次のオプションは、サブコマンドより前に指定します。
 
 | オプション | 動作 |
 | --- | --- |
-| （なし） | 保存済みの説明があれば使い、作った説明は保存します。 |
-| `--regenerate` | 保存済みの説明を使わずに作り直し、保存済みの説明を新しいもので置き換えます。 |
-| `--no-cache` | 保存済みの説明を使わず、作った説明も保存しません。 |
-| `--cache-dir <フォルダ>` | 説明を保存するフォルダを変えます。 |
+| `--config <パス>` | 指定した設定ファイルを、ほかの設定ファイルより優先して読み込みます。 |
+| `--report-dir <パス>` | 実行レポートの保存先を変更します。 |
+| `--no-color` | ログを色なしで表示します。 |
 
-説明は、既定で `~/.cache/excel_note/export/` に保存します。
-保存するものには、シートの画像、抽出した文字、AI の説明が含まれます。
-ブックの内容を出力先のほかに残したくない場合は、`--cache-dir` で案件のフォルダの中などを指定するか、`--no-cache` を使ってください。
-保存場所は、自分だけが書き込めるフォルダにしてください。
-30日使わなかった説明は、次の `export --context` のときに削除します。削除するのは、このツールが保存した説明だけです。
+### 3.4. 実行結果の読み方
 
-再利用した説明の画像は、前回と同じ `img/` のフォルダに置きます。
-そのフォルダのファイルが書き換えられていた場合は、上書きせずにエラーで止まります。フォルダを削除するか、`--regenerate` で作り直してください。
+結果は標準出力に、1行ごとの `key=value` で表示します。進捗と警告は標準エラーへ出します。
+次のオプションは、サブコマンドの前後どちらにも指定できます。短い形の `-v` と `-q` は、サブコマンドより前だけです。
 
-### 3.7. 大きなブックを分けて書き出す
+| オプション | 動作 |
+| --- | --- |
+| `--json` | 結果を1つの JSON にします。スクリプトや AI エージェントから使うときに指定します。 |
+| `--full-output` | 変更のなかった対象も、省略せずに表示します。 |
+| `-v` / `--verbose`、`-q` / `--quiet` | ログの量だけを変えます。結果は変わりません。 |
 
-シートや表が多く、1つの Markdown が AI のエージェントや人が一度に読める量を超える場合は、`--layout split` で分けて書き出します。
+| 終了コード | 意味 | 次の操作 |
+| --- | --- | --- |
+| `0` | 成功しました。 | `rename-required` など、確認が必要な状態が残る場合があります。結果の `statusCounts` を確かめます。 |
+| `1` | 一部またはすべての対象で、読み取り・生成・書き込みに失敗しました。 | `results` の `message` で原因を確かめ、直してから同じコマンドを実行します。成功した対象は残っています。 |
+| `2` | 未解決の競合があるか、引数に誤りがあります。 | 競合は「[競合の判定と解決](docs/reference/synchronization.md#競合の判定と解決)」に従って解決します。 |
+| `3` | 設定ファイルや対象の指定に誤りがあります。 | `message` が示す設定ファイルや引数を直します。 |
+
+`status` と、`--dry-run` を付けない同期コマンドは、`~/.tkn/excel_note/state/runs/<run-id>/` に実行レポートを保存します。`export` は保存しません。
+出力の全項目は「[CLI 出力契約](docs/reference/cli-output.md)」、状態の一覧とレポートの読み方は「[同期の仕様](docs/reference/synchronization.md#実行結果の読み方)」にあります。
+
+### 3.5. 設定ファイルの場所と優先順位
+
+設定は次の順に読み、後に読んだ値を優先します。
+
+1. 組み込みの既定値。
+2. ユーザー共通の `~/.tkn/excel_note/config.yaml`。
+3. コマンドを実行したフォルダの `.tkn/excel_note/config.yaml`。
+4. `--config` で指定したファイル。
+
+`sources` は、後のファイルに書くと全体を置き換えます。
+すべての設定項目と既定値は「[設定リファレンス](docs/reference/configuration.md)」にあります。
+
+## 4. 導入と更新
+
+### 4.1. 動作環境
+
+| 使う機能 | 必要なもの |
+| --- | --- |
+| 抽出した文字での質問、書き出し、代理ノートの管理 | Python 3.11 以降、[uv](https://docs.astral.sh/uv/)、Git、Skill を読み込める AI エージェント |
+| シート説明（`--context`） | 上記に加えて、Windows、デスクトップ版 Microsoft Excel、画像対応の AI の接続先 |
+| 概要（`--mode overview`） | 上記の1行目に加えて、AI の接続先。Windows とデスクトップ版 Excel があれば、図のあるシートの縮小図も使います。 |
+| シート画像の cover（`cover.mode: sheet`） | 上記の1行目に加えて、Windows、デスクトップ版 Microsoft Excel |
+
+動作確認は Windows で行っています。Windows 以外での動作は未検証です。
+
+既定の AI の接続先は、ログイン済みの Codex CLI です。
+Claude Code、GitHub Copilot、Antigravity、Ollama、Azure OpenAI にも変えられます（「[AI 接続の準備](docs/guides/sheet-content.md#準備)」）。
+
+### 4.2. Skill と CLI を入れる
+
+まず、CLI を GitHub からインストールします。
+`tkn-excel-note` コマンドが、uv が管理する専用の環境に入ります。
 
 ```shell
-tkn-excel-note export "C:\path\to\book.xlsx" --layout split
+uv tool install git+https://github.com/tuckn/tkn_excel_note
 ```
 
-Markdown は目次になり、同じ場所のフォルダ `<ファイル名>.d`（`book.xlsx.d`）に、シートごとのファイルを作成します。
+バージョンを確かめます。
+`tkn-excel-note 6.1.0` のように表示されれば、CLI の導入は完了です。
+
+```shell
+tkn-excel-note --version
+```
+
+次に、Skill のフォルダ `skills/use-excel-notes` を、使う AI エージェントの Skill の置き場所へ写します。
+次は、PowerShell で Claude Code に入れる例です。一時フォルダにリポジトリを取得し、Skill だけを写します。
+
+```powershell
+git clone --depth 1 https://github.com/tuckn/tkn_excel_note "$env:TEMP\tkn_excel_note"
+New-Item -ItemType Directory -Force "$HOME\.claude\skills\use-excel-notes"
+Copy-Item "$env:TEMP\tkn_excel_note\skills\use-excel-notes\SKILL.md" "$HOME\.claude\skills\use-excel-notes\"
+```
+
+Codex では、写し先を `$HOME\.codex\skills\use-excel-notes` に替えます。
+写した後は、AI エージェントの新しい会話を始めてください。
+
+AI エージェントに導入を頼むこともできます。
+次の依頼では、CLI が uv の環境に、Skill が AI エージェントの Skill の置き場所に入ります。
 
 ```text
-book.xlsx.md                 目次：Workbook Map、ブック要約、シートの一覧
-book.xlsx.d/
-  sheets/01_<シート名>.md    シートごと：AI の説明、Extracted Text
-  tables/<テーブル名>.jsonl  大きい表の全行（1行が1つの JSON）
-  drawings.jsonl             全シートの図形・画像・グラフ・グループ・コネクタ（ある場合）
-  changes.md                 取り消し線・赤の文字・黄色の塗り・コメントの一覧
-  img/                       出典画像（--context を付けた場合）
-  manifest.json              このコマンドが作成したファイルの一覧
+https://github.com/tuckn/tkn_excel_note の README の「導入と更新」に従って、
+CLI tkn-excel-note と Skill use-excel-notes を入れて。設定ファイルはまだ作らないで。
 ```
 
-- 目次のシートの一覧から、読むシートと表を選べます。一覧には、シートごとの文字数、表の名前と行数、取り消し線・色・コメントの件数を示します。
-- データが30行または8,000字を超える Excel のテーブルは、シートのファイルに載せず、`tables/` の JSONL に全行を書き出します。キーは列名で、`_row` が Excel の行番号です。
-- `--force` で書き出し直すと、目次と、前回このコマンドが書いたままのファイル（`manifest.json` に記録した内容のハッシュ値で確かめます）だけを置き換えます。フォルダに置いたほかのファイルは変更しません。書き出した後に手で変更したファイルがある場合と、`manifest.json` のないフォルダの場合は、書き込まずに `export-error` にします。
+### 4.3. 最初の設定
 
-書き出した Markdown（`type: ExcelExport`）は、`push` で Excel へ反映する対象になりません。
-Frontmatter の編集を Excel に反映したい場合は、次の同期を使います。
-
-### 3.8. 概要を読んで、詳しく見るブックを選ぶ
-
-1冊なら、次のコマンドでタイトルの下に「概要」を付けます。目的、各シートの役割、本文に名前がある資料、版の手がかりを読めます。セル番地付きの抽出結果はその下に続きます。
-
-```shell
-tkn-excel-note export "C:\path\to\example.xlsx" --mode overview
-tkn-excel-note export "C:\path\to\books" --mode overview --output-dir "C:\path\to\notes"
-```
-
-フォルダを渡すと、各ノートへのリンク、目的、更新者、処理結果をまとめた `excel-overview.md` を出力先の直下に作ります。`--layout split` では、各ブックの概要を目次のノートに置きます。`--dry-run` で書き込み前に予定を確認できます。
-
-AI には、ファイル名、タイトル・件名・キーワード・コメント、表示中のシート名・件数・抽出した文字、指定した補足文を送ります。非表示シートの名前や内容は既定ではAIへ送りません。長いテーブルは先頭5行と末尾3行を送ります。図形・画像・グラフがある表示中のワークシートだけに縮小図を添えます。対象がなければ Excel は起動しません。1ページに収まらないシートは左上の範囲を写し、画像化できなかったシートは文字で説明します。文書プロパティの作成者・最終更新者は AI に送らず、最終更新者と更新日時はツールがノートに記入します。
-
-同じノートを更新するときは `--force` を付けます。保存した概要があれば再利用します。`--regenerate` は概要を作り直し、`--no-cache` は保存と再利用を止めます。`--cache-dir` で保存場所を変えられます。同じブックに詳しい説明を付けたノート（`--mode full`）がある場合は、概要で上書きせず、一覧に `kept` と表示します。出力先にあるのが別のブックの詳しいノートの場合は、置き換えずにそのブックをエラーにします。
-
-一覧 `excel-overview.md` は、書き出し直すたびに表だけを新しくします。表の前後に書いたメモ（読むブックの印など）は残ります。
-
-## 4. フォルダを継続的に同期する
-
-同期では、設定ファイルに登録した source ごとに、ブックと代理ノートを対応付けて管理します。
-`pull` と `push` は、実行したときに一度だけ処理します。
-フォルダを常に監視する機能はないため、定期的に取り込む場合はタスクスケジューラーなどから `pull` を実行します。
-
-```mermaid
-flowchart LR
-    config[("設定ファイル<br/>config.yaml")]
-    books[("Excel ブック<br/>入力フォルダ・原本")]
-    notes[("代理ノート<br/>Frontmatter・本文")]
-    state[("同期記録<br/>sync-state.json")]
-    pull["pull --source library<br/>Excel の更新を取り込む"]
-    edit["ノートの Frontmatter を編集"]
-    push["push --source library<br/>Frontmatter の変更を反映"]
-
-    config -.->|入力フォルダ・ノート保存先| pull
-    config -.->|同期対象| push
-    books -->|Excel を保存して実行| pull
-    pull -->|作成・更新| notes
-    notes --> edit
-    edit -->|編集後に実行| push
-    push -->|対応する文書プロパティのみ更新| books
-    state <-.->|前回一致した値を比較・更新| pull
-    state <-.->|前回一致した値を比較・更新| push
-```
-
-### 4.1. 設定ファイルを作る
-
-設定ファイルのひな形を作成します。
+ブックを指定して質問する・書き出すだけなら、設定ファイルは要りません。
+決まったフォルダのブックを代理ノートで管理する場合と、AI の接続先を変える場合に作ります。
 
 ```shell
 tkn-excel-note config init
 ```
 
-`~/.tkn/excel_note/config.yaml` が作成され、そのパスが結果の `configPath` に表示されます。
-内容の異なるファイルが既にある場合は、エラーになり置き換えません。
-
-作成したファイルの `sources` を、自分の入力フォルダとノート保存先に書き換えます。
-ひな形にはサンプルの source `personal-excel` があります。
-次の例では、source の ID を `library` に変えています。
-`sources` 以外の項目はそのまま残します。
+`~/.tkn/excel_note/config.yaml` ができます。内容の異なるファイルが既にある場合は、置き換えずにエラーになります。
+ひな形にある見本の source `personal-excel` を、自分のフォルダに書き換えます。
+次は `sources` の部分だけの例で、ほかの項目はそのまま残します。
 
 ```yaml
 sources:
@@ -456,279 +427,85 @@ sources:
     workbooks:
       dir: 'C:\path\to\workbooks'
       recursive: true
-      include: ['*.xlsx', '*.xlsm']
     notes:
       dir: 'C:\path\to\notes'
       frontmatter_term_format: plain
 ```
 
-| 設定キー | 意味 |
-| --- | --- |
-| `workbooks.dir` | 入力ブックのフォルダです。 |
-| `workbooks.recursive` | `true` でサブフォルダも対象にし、フォルダ構成をノート側にも再現します。 |
-| `workbooks.include` | 対象にするファイルのパターンです。 |
-| `notes.dir` | 代理ノートを保存するフォルダです。Obsidian の Vault 内のフォルダを指定できます。 |
-| `notes.frontmatter_term_format` | `plain` で `keywords` と `categories` を通常の文字列に、既定の `obsidian-link` で `[[...]]` のリンクにします。 |
-
+`library` は、自分で決める source ID です。`workbooks.dir` にブックのフォルダ、`notes.dir` にノートの保存先を書きます。
 Windows のパスは、例のようにシングルクォートで囲みます。
-編集後、読み込まれた設定を確認します。
+
+AI の接続先を変える場合は、同じファイルの `generation.generators.my-codex-def.genai_profile` を、`claude-default`・`copilot-default`・`antigravity-default` などに替えます。
+
+編集したら、設定が読めることを確かめます。
+`config.sources.library.workbooks.dir` などに、書いた値が表示されれば完了です。
 
 ```shell
 tkn-excel-note config list
 ```
 
-`config list` は `config.cover.mode=auto` のように1行ずつ表示します。
-Windows パスはそのままコピーできます。
-JSON が必要な場合は `tkn-excel-note config list --json` を使います。
+### 4.4. 使えることを確かめる
 
-ほかの設定キーと、設定ファイルの優先順位は「[設定リファレンス](docs/reference/configuration.md)」を参照してください。
+保存済みのブックを1つ選び、AI エージェントに次のように頼みます。
 
-### 4.2. 最初の取り込み
-
-`--dry-run` で、作成される代理ノートを確認してから実行します。
-
-```shell
-tkn-excel-note pull --source library --dry-run
-tkn-excel-note pull --source library
+```text
+「C:\path\to\book.xlsx」には何が書いてある？ シートごとに教えて。
 ```
 
-`notes.dir` に、ブックごとの代理ノート `<ファイル名>.md` が作成されます。
-`recursive: true` の場合、入力フォルダの `2026/example.xlsx` は `notes.dir` の `2026/example.xlsx.md` になります。
-代理ノートの Frontmatter には、`noteId`（ノートの識別子）や `sourceFileName`（入力フォルダからの相対パス）など、同期に使う項目が入ります。
-`--context` で使った文章の profile 名は、Frontmatter の `contextProfiles` に一覧で残ります。
-複数の profile を使った場合は、すべての名前を重複なく残します。
+シートの名前とセル位置を添えた答えが返れば、Skill と CLI が動いています。
+CLI が使えないという答えなら `tkn-excel-note --version` を、Skill が使われていないようなら `SKILL.md` を写した場所を確かめてください。
 
-代理ノートの Frontmatter は `type: Excel`・`schemaVersion: "4.0.0"` の形式です。
-項目の並び、日時の表記、各項目の意味は「[ノートの形式](docs/reference/note-format.md)」を参照してください。
+source を登録した場合は、続けて「登録した Excel のフォルダの代理ノートを作って」と頼みます。
+`notes.dir` に `<ブックのファイル名>.md` ができれば完了です。
 
-結果は画面に表示され、処理ごとのレポートが `~/.tkn/excel_note/state/runs/<run-id>/` に保存されます。
-作成されたノートは `created` と表示されます。
-状態の意味は「[実行結果の読み方](#6-実行結果の読み方)」を参照してください。
+### 4.5. 更新する
 
-AI の説明も生成する場合は、`--context` を付けます。
-送信する情報と呼び出し回数は「[AI による説明を付ける](#32-ai-による説明を付ける)」と同じです。
+CLI と Skill は、一緒に更新します。片方だけが新しいと、手順とコマンドが合わなくなることがあるためです。
+Skill が求める CLI の版は、`SKILL.md` の Frontmatter の `requires-cli-tkn-excel-note` にあり、合わないときは AI エージェントが知らせます。
 
 ```shell
-tkn-excel-note pull --source library --context --dry-run
-tkn-excel-note pull --source library --context
+uv tool install --reinstall git+https://github.com/tuckn/tkn_excel_note
+tkn-excel-note --version
 ```
 
-`pull` は `--source <id>` または `--all-sources` のどちらかを指定します。
-2つは併用できません。
-source 内の1ブックだけを取り込む場合は、ファイル名を指定します。
-相対パスは `workbooks.dir` が基準です。
-`workbooks.dir` 配下の絶対パスも使えます。
-ファイルを指定した場合も、`workbooks` の `recursive`・`include`・`ignore` の設定を適用します。
-ファイルの指定は `--all-sources` と併用できません。
+続けて、「[Skill と CLI を入れる](#42-skill-と-cli-を入れる)」と同じ方法で、新しい `SKILL.md` を写します。一時フォルダに前に取得したリポジトリが残っている場合は、先に `git -C "$env:TEMP\tkn_excel_note" pull` で新しくします。
+この方法で入るのは、GitHub の既定ブランチに公開されている内容です。
 
-```shell
-tkn-excel-note pull --source library "example.xlsx" --dry-run
-tkn-excel-note pull --source library "example.xlsx" --sheet "概要" --context
-```
+バージョンごとの変更と必要な対応は [CHANGELOG.md](CHANGELOG.md) にあります。
+以前の形式（`type: excel` など）の代理ノートは、「[既存代理ノートのYAMLだけを移行する](docs/reference/note-format.md#既存代理ノートのyamlだけを移行する)」の方法で今の形式にできます。
 
-登録済みのすべての source をまとめて取り込む場合は、次のように実行します。
-`--context` や cover のオプションも組み合わせられます。
+## 5. 対応範囲と制限
 
-```shell
-tkn-excel-note pull --all-sources --dry-run
-tkn-excel-note pull --all-sources
-tkn-excel-note pull --all-sources --context
-```
+- 入力は `.xlsx` と `.xlsm` です。旧形式の `.xls` は、同梱のスクリプトで変換してから使います（「[旧 `.xls` を変換する](docs/guides/catalog-operations.md#旧-xls-を変換する)」）。
+- グラフシートなど、ワークシート以外のシートは内容を抽出せず、未対応として記録します。
+- ブックへ書き戻せるのは、「[Frontmatter の変更を Excel に反映する](docs/guides/sync.md#frontmatter-の変更を-excel-に反映する)」で示した文書プロパティだけです。セルや図形の内容は、Markdown から書き戻せません。
+- デジタル署名付きのブックへの書き込みは拒否します。
+- 長いデータの表は、AI に説明させるときに途中の行を要約します。画像・セル・オブジェクトの数が上限を超えるシートは、説明を作らずに飛ばします（「[AI による説明を付ける](docs/guides/export.md#ai-による説明を付ける)」）。
+- Windows で長いパスが有効でない場合（Windows の既定）、`export` が作るファイルのパスは 259 字までです。超える場合は、書き出す前にエラーにします（「[長いパスの制限](docs/guides/export.md#長いパスの制限)」）。
 
-### 4.3. Excel の更新を取り込む
-
-Excel を保存した後、同じ `pull` を実行します。
-
-```shell
-tkn-excel-note pull --source library --context
-```
-
-`--context` を付けた `pull` は、変更のないシートの説明を再利用し、変更されたシートだけを AI で解析し直します。
-すべての説明を再利用できる場合、AI の呼び出しは0回です。
-補足文の内容や文章の profile を変えた場合は、該当するシートとブック要約を生成し直します。
-
-`--context` を付けずに `pull` を実行すると、既存の説明はそのまま残します。
-説明の生成後に Excel の内容が変わっていれば、Frontmatter の `contextStatus` を `stale` にして、説明が古いことを示します。
-
-| `contextStatus` | 意味 |
-| --- | --- |
-| `not-generated` | 説明をまだ生成していません。 |
-| `current` | すべてのシートの説明が、保存済みの Excel と対応しています。人が内容を確認したという意味ではありません。 |
-| `partial` | 説明を生成していないシートがあります。 |
-| `stale` | 説明の生成後に Excel の内容が変わりました。`--context` を付けて `pull` すると更新します。 |
-| `unverified` | 手直しされた説明などがあり、Excel との対応を確認できません。 |
-
-代理ノートの本文のうち、ツールが管理する範囲は `<!-- excel-catalog:begin ... -->` と `<!-- excel-catalog:end ... -->` のマーカーで囲まれています。
-マーカーの外に書いた文章と、ツールが知らない Frontmatter 項目は保持します。
-マーカー内の説明を手直しした場合、`--context` はその説明を上書きせずに停止します。
-意図して生成し直す場合だけ `--context --force` を指定します。
-
-### 4.4. Frontmatter の変更を Excel に反映する
-
-代理ノートの次の項目を編集すると、Excel の文書プロパティへ反映できます。
-
-| 代理ノートの項目 | Excel の文書プロパティ |
-| --- | --- |
-| `title` | タイトル |
-| `subject` | 件名 |
-| `author` | 作成者 |
-| `keywords` | キーワード |
-| `categories` | 分類 |
-| `comments` | コメント |
-
-```shell
-tkn-excel-note push --source library --dry-run
-tkn-excel-note push --source library
-```
-
-特定のノートだけを反映する場合は、`--note "book.xlsx.md"` のようにノート名を指定します。
-
-`push` は、ブックをバックアップしてから文書プロパティだけを書き換え、書き込み後に内容を検証します。
-セル、図形、AI の説明、ノートの本文は Excel へ書き戻しません。
-バックアップは `~/.tkn/excel_note/state/backups/` に保存されます。
-
-Excel とノートで同じ項目を別々の値に変えていた場合、そのブックへの反映を見送り、`conflict` として報告します。
-どちらの値を採用するかを指定して解決する方法は、「[競合の判定と解決](docs/reference/synchronization.md#競合の判定と解決)」を参照してください。
-
-### 4.5. カード表示用の画像（cover）を作る
-
-`pull` は、Frontmatter の `cover` に、ブックの画像へのリンクを設定します。
-Obsidian Bases のカードビューで、この画像をサムネイルとして表示できます。
-
-cover 用の画像は既定で `notes.dir/thumbnails/` に WebP（可逆圧縮）で保存します。
-`cover.image` の設定でサイズ・形式・品質・可逆圧縮を変更できます（[設定リファレンス](docs/reference/configuration.md#画像ファイルの形式)）。
-既存の自動管理の cover は次回の `pull` で更新し、旧画像と手動指定の cover は保持します。
-
-既定では、Excel が保存時に埋め込んだサムネイル画像を使います。
-サムネイルがないブックや、特定の範囲を表示したい場合は、シートの指定範囲を画像化できます。
-この画像化は Excel を使いますが、AI は使いません。
-Excel の進捗ウィンドウは画面に表示されません（「[画像化中の進捗ウィンドウ](docs/guides/sheet-content.md#画像化中の進捗ウィンドウ)」）。
-
-```shell
-tkn-excel-note pull --source library --cover sheet --cover-range "A1:Q50"
-```
-
-一度成功した条件はブックごとに記録され、次回からはオプションを省略しても同じ条件で更新します。
-手動で設定した `cover` は上書きしません。
-設定方法とカードビューの例は、「[代理ノートの管理](docs/guides/catalog-operations.md)」を参照してください。
-
-### 4.6. 失敗した後に再実行する
-
-一部のブックで失敗しても、ほかのブックの処理結果は残ります。
-原因を解消した後、同じコマンドを再実行してください。
-`pull --context` と `export --context` は、完了したシートの説明を再利用して、残りから続けます。
-
-ブックを移動・名前変更した場合や、元のブックを削除した場合の扱いは、「[同期の仕様](docs/reference/synchronization.md#名前変更と移動)」と「[元ブックがない代理ノートを削除する](docs/guides/catalog-operations.md#元ブックがない代理ノートを削除する)」を参照してください。
-通常の同期で、ブックや代理ノートを削除することはありません。
-
-## 5. コマンド一覧
-
-| 目的 | コマンド | 詳細 |
-| --- | --- | --- |
-| ブックまたはフォルダを Markdown に書き出す | `export <ファイルまたはフォルダ> [--mode text/overview/full]`（`--context` は full） | [1つのブックを Markdown にする](#3-1つのブックを-markdown-にする) |
-| 設定ファイルを作成・確認する | `config init` / `config list` | [設定リファレンス](docs/reference/configuration.md) |
-| Excel の更新を代理ノートへ取り込む | `pull (--source <id> または --all-sources) [--context]` | [最初の取り込み](#42-最初の取り込み) |
-| Frontmatter の編集を Excel へ反映する | `push --source <id> [--note <ノート>]` | [Frontmatter の変更を Excel に反映する](#44-frontmatter-の変更を-excel-に反映する) |
-| 同期の状況を確認する（変更なし） | `status --source <id>` | [同期の仕様](docs/reference/synchronization.md#状態と次の操作) |
-| 保存済みブックのシート名を一覧する | `workbook list-sheets --workbook <パス>` | [対象シートと出力言語を選ぶ](#33-対象シートと出力言語を選ぶ) |
-| ブックに移動を追跡するための固定 ID を付ける | `adopt --source <id>` | [名前変更と移動](docs/reference/synchronization.md#名前変更と移動) |
-| 元ブックがない代理ノートを削除する | `delete-notes --source <id> --note <ノート>` | [代理ノートの管理](docs/guides/catalog-operations.md#元ブックがない代理ノートを削除する) |
-
-書き込みを伴うコマンド（`export`、`pull`、`push`、`adopt`、`delete-notes`）は、`--dry-run` で変更予定だけを確認できます。
-次のオプションは、サブコマンドより前に指定します。
-
-| オプション | 動作 |
-| --- | --- |
-| `--config <パス>` | 指定した設定ファイルを、ほかの設定ファイルより優先して読み込みます。 |
-| `-v` / `--verbose` | 比較した値や変更予定の方向などの詳細を表示します。 |
-| `-q` / `--quiet` | 情報ログを表示しません。 |
-| `--no-color` | ログを色なしで表示します。 |
-| `--report-dir <パス>` | 実行レポートの保存先を変更します。 |
-
-## 6. 実行結果の読み方
-
-コマンドの結果は、標準出力に1行ごとの `key=value` で表示します。
-入れ子のキーは `.`、配列の要素は `[0]` のような番号でつなぎます。
-空の配列・mapping は `[]` / `{}`、真偽値は `true` / `false`、未設定値は `null` と表示します。
-文字列は引用符で囲みません。
-Windows パスは省略や二重エスケープをせずに表示し、制御文字だけをエスケープします。
-進捗・警告・診断は、常に標準エラーへ出力します。
-
-`--json` を付けると、標準出力を1つの JSON document に切り替えます。
-変更のない対象や skip した対象の詳細は件数にまとめ、省略した場合は `detailsHint` に確認方法を示します。
-失敗した対象と要確認の対象は `results` に残り、パスと理由を別の項目で確認できます。
-`--full-output` を付けると、どちらの形式でも全対象の詳細を表示します。
-`--json` と `--full-output` は、コマンドの前後のどちらにも、多段のサブコマンドの途中にも指定できます。
-`--quiet` / `--verbose` が変えるのはログの量だけです。
-端末・パイプ・リダイレクトのどれに出力しても、結果の形式は変わりません。
-
-```shell
-tkn-excel-note pull --source library --dry-run
-tkn-excel-note --json pull --source library --dry-run
-tkn-excel-note pull --source library --dry-run --full-output --json
-```
-
-`.xls` を変換する PowerShell スクリプト（「[旧 `.xls` を変換する](docs/guides/catalog-operations.md#旧-xls-を変換する)」）では、同じ切り替えに `-Json` / `-FullOutput` / `-Quiet` を使います。
-出力の項目と形式の詳細は「[CLI 出力契約](docs/reference/cli-output.md)」を参照してください。
-スクリプトから利用する場合は、標準出力の JSON と終了コードで結果を判定できます。
-
-| 終了コード | 意味 |
-| --- | --- |
-| `0` | 成功しました。`rename-required` などの確認が必要な状態が残る場合もあるため、結果 JSON の `statusCounts` も確認します。 |
-| `1` | 一部またはすべての対象で、読み取り・生成・書き込みに失敗しました。 |
-| `2` | 未解決の競合があります。コマンドの引数に誤りがある場合も `2` になります。 |
-| `3` | 設定ファイルや対象の指定に誤りがあります。 |
-
-`status` と、`--dry-run` を付けない同期コマンドは、実行レポートを `~/.tkn/excel_note/state/runs/<run-id>/` に保存します。
-ファイルごとの結果は `actions.csv`、項目ごとの比較は `differences.csv` で確認できます。
-`export` はレポートを保存しません。
-状態の一覧と対応方法は「[状態と次の操作](docs/reference/synchronization.md#状態と次の操作)」を参照してください。
-
-## 7. 保存場所
+## 6. 保存場所
 
 | 保存場所 | 内容 | 失った場合の影響 |
 | --- | --- | --- |
 | `~/.tkn/excel_note/config.yaml` | 設定ファイル | 入力フォルダと保存先の指定を作り直す必要があります。 |
 | `notes.dir`（source ごと） | 代理ノートと、その `img/`・`thumbnails/` の画像 | 手書きの本文と生成済みの説明を失います。ブックからは復元できません。 |
-| `~/.tkn/excel_note/state/sync-state.json` | 同期記録 | 既存の差分が競合として扱われることがあります。 |
-| `~/.tkn/excel_note/state/backups/` | `push` などで書き換える前のブック、削除前のノート | 過去の状態に戻せなくなります。 |
+| `~/.tkn/excel_note/state/sync-state.json` | ブックとノートの対応と、前回一致した値（同期記録） | 既存の差分が競合として扱われることがあります。 |
+| `~/.tkn/excel_note/state/backups/` | 書き換える前のブック、削除する前のノート | 過去の状態に戻せなくなります。 |
 | `~/.tkn/excel_note/state/context/` | 説明の再利用・保護の記録と AI の使用量 | 説明を再利用できなくなります。手直しの有無を確認できないため、既存の説明の置き換えが止まる場合があります。 |
 | `~/.tkn/excel_note/state/runs/` | 実行レポート | 過去の実行を調べられなくなります。 |
-| 出力先の `excel-overview.md` | 概要モードでフォルダを書き出したときの一覧 | 同じフォルダを書き出すと作り直します。 |
-| `~/.tkn/excel_note/state/export/usage/` | 概要とシート説明の AI 使用量 | 使用量の記録を失います。書き出し結果には影響しません。 |
-| `~/.cache/excel_note/export/`（`--cache-dir` で変更可） | 概要の AI の答えと、full の説明（シートの画像、抽出した文字、AI の出力） | 次の概要・シート説明の書き出しで作り直します。書き出し済みの Markdown には影響しません。 |
+| `~/.tkn/excel_note/state/export/usage/` | 書き出しでの AI の使用量 | 使用量の記録を失います。書き出しの結果には影響しません。 |
+| `~/.cache/excel_note/export/`（`--cache-dir` で変更可） | 書き出しで再利用する概要と説明（シートの画像、抽出した文字、AI の出力） | 次に書き出すときに作り直すため、時間と費用がかかります。書き出し済みの Markdown には影響しません。 |
+
+書き出した Markdown、`img/`、`excel-overview.md` は、指定した出力先にできます。
+Markdown を移動・共有するときは、`img/` も一緒に扱ってください。
 
 別の PC へ移す場合は、ブック、代理ノートと画像、`~/.tkn/excel_note/` を一緒に移します。
-ノートとレポート、`export --context` で保存した説明には、元ファイルのパスや抽出した本文が含まれます。
+ノートとレポート、保存した説明には、元ファイルのパスや抽出した本文が含まれます。
 公開するリポジトリなどに含めないよう注意してください。
 
-## 8. 対応範囲と制限
+## 7. 開発と検証
 
-- 入力は `.xlsx` と `.xlsm` です。旧形式の `.xls` は、同梱のスクリプトで変換してから使います（「[旧 `.xls` を変換する](docs/guides/catalog-operations.md#旧-xls-を変換する)」）。
-- 保存済みの内容だけを読み取ります。Excel で開いたまま保存していない編集は対象外です。
-- 数式は再計算せず、保存されている値を使います。
-- チャートシートなど、ワークシート以外のシートは内容を抽出せず、未対応として記録します。
-- Excel へ書き戻せるのは、[Frontmatter の変更を Excel に反映する](#44-frontmatter-の変更を-excel-に反映する)で示した文書プロパティだけです。
-- デジタル署名付きのブックへの書き込みは拒否します。
-- AI の説明は解釈を含みます。`contextStatus: current` は、説明と Excel の対応を示すもので、内容の正確さを保証しません。
-- Windows で長いパスが有効でない場合（`LongPathsEnabled` が 1 でない、Windows の既定）、`export` が作るファイルのパスは 259 字までです。超える場合は、書き出す前に、作ろうとした最も長いパスと字数を示してエラーにします（`--dry-run` でも確かめます）。`--layout split` のシートごとのファイルや、`--context` の `img/` の画像は、ノートより深い場所に作るため、先に上限に達します。数えるのは、指定したパスの字数です。実際の場所が深いフォルダでも、ドライブ文字やジャンクションなどの短いパスから指定すれば書き出せます。
-
-## 9. 更新
-
-リポジトリを更新した後は、CLI を再インストールします。
-
-```shell
-cd "C:\path\to\tkn_excel_note"
-uv tool install . --reinstall
-tkn-excel-note --version
-```
-
-バージョンごとの変更内容と必要な対応は [CHANGELOG.md](CHANGELOG.md) を参照してください。
-以前の形式（`type: excel` など）の代理ノートを現在の形式へ移す方法は、「[既存代理ノートのYAMLだけを移行する](docs/reference/note-format.md#既存代理ノートのyamlだけを移行する)」で説明しています。
-
-## 10. 開発と検証
-
-開発用の依存関係をインストールし、テストと静的検査を実行します。
+リポジトリのフォルダで、開発用の依存関係をインストールし、テストと静的検査を実行します。
 
 ```shell
 uv sync --locked
@@ -747,9 +524,12 @@ uv run pytest tests/test_sheet_cover_native.py
 Remove-Item Env:TKN_EXCEL_NOTE_NATIVE_TESTS
 ```
 
-コードの変更をインストール済みの CLI へすぐに反映する場合は、`uv tool install -e . --reinstall` で編集可能モードでインストールします。
+作業中のコードをインストール済みの CLI へ反映する場合は、`uv tool install -e . --reinstall` で編集可能モードでインストールします。
 依存関係、パッケージのメタデータ、同梱リソースを変更した場合は、再インストールが必要です。
 テストと設定例には、架空のデータだけを使います。
+
+README と `docs/guides/` のコマンド例、上の「[設定で変えられること](#23-設定で変えられること)」の項目名と既定値、文書間のリンクは、`tests/test_docs.py` が実装と照らして確かめます。
+CLI の版を上げるときは、同じ変更で `SKILL.md` の `requires-cli-tkn-excel-note` の範囲も直します。
 
 Python パッケージ名は `excel_catalog_pipeline` です。
 主な実装の入口は次のとおりです。
@@ -766,16 +546,20 @@ Python パッケージ名は `excel_catalog_pipeline` です。
 | [note_profiles/](src/excel_catalog_pipeline/note_profiles/tkn-obsidian-v1/template.md) | 代理ノートのテンプレート |
 | [context_profiles/](src/excel_catalog_pipeline/context_profiles/) | 文章の profile（プロンプト・出力スキーマ・テンプレート） |
 
-## 11. 関連ドキュメント
+## 8. 関連ドキュメント
 
 | 文書 | 読む目的 |
 | --- | --- |
-| [AI によるシート説明とブック要約](docs/guides/sheet-content.md) | AI 接続の準備、説明の再利用と保護、独自の文章 profile の作成 |
+| [Skill の説明](skills/use-excel-notes/README.md) | AI エージェントと CLI のやり取りの図、依存するものと、ないときの動き |
+| [Skill の手順](skills/use-excel-notes/SKILL.md) | AI エージェントが従う手順の正本 |
+| [ブックを Markdown に書き出す](docs/guides/export.md) | `export` の出力先、対象シート、補足文、概要、書き出し直し、大きなブックの分割 |
+| [フォルダを継続的に同期する](docs/guides/sync.md) | `pull` と `push` の手順、cover 画像、失敗した後の再実行 |
+| [AI によるシート説明とブック要約](docs/guides/sheet-content.md) | AI 接続の準備、送信する情報、説明の再利用と保護、独自の文章 profile の作成 |
 | [多数のブックに AI の説明を付ける](docs/guides/bulk-context.md) | 一括実行の前に決める設定、進め方、止まったときの対処、処理に手間のかかるブックの形 |
 | [代理ノートの管理](docs/guides/catalog-operations.md) | cover 画像の設定、元ブックがないノートの削除、`.xls` の変換 |
 | [設定リファレンス](docs/reference/configuration.md) | すべての設定キー、既定値、設定ファイルの優先順位 |
 | [同期の仕様](docs/reference/synchronization.md) | 項目の対応、競合の解決、名前変更、状態と終了コード、レポート |
 | [ノートの形式](docs/reference/note-format.md) | Frontmatter の項目、本文の構成、Workbook Map の各列の意味 |
-| [AI エージェント用の Skill](skills/use-excel-notes/SKILL.md) | Claude Code・Codex などの AI エージェントが、このコマンドでブックを読む・書き出す・説明を付ける手順（[説明](skills/use-excel-notes/README.md)） |
+| [CLI 出力契約](docs/reference/cli-output.md) | 標準出力・標準エラー・終了コード・JSON の項目 |
 | [変更履歴](CHANGELOG.md) | バージョンごとの変更点 |
 | [ライセンス](LICENSE) | 利用許諾 |
