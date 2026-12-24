@@ -6,6 +6,7 @@
 - インストールと更新の手順を、リポジトリを取得せずに済む `uv tool install git+https://github.com/tuckn/tkn_excel_note` に改め、Skill を AI エージェントの置き場所へ写す手順を加えた。
 - README にあった `export` と同期（`pull`・`push`）の詳しい手順を、`docs/guides/export.md` と `docs/guides/sync.md` に移した。README の節へのリンクを保存している場合は、リンク先を変える。
 - README とガイドのコマンド例、README の設定項目の既定値、文書間のリンクが実装と合うことを、テスト（`tests/test_docs.py`）で確かめるようにした。
+- ノートの形式の説明（`docs/reference/note-format.md`）などに残っていた、非表示のシートも抽出するという記述を、6.0.0 からの動きに合わせて直した。「Extracted Text」と `drawings.jsonl` に非表示のシートが入るのは、`export --sheet` で名前を指定したときだけである。CLI の動きは変わらない。
 
 ## 6.1.0 - 2026-12-21
 

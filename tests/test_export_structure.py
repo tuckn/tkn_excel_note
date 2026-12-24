@@ -99,12 +99,18 @@ def book_with(book, drawing="", *, grid=GRID, cells="", extra="", styles=STYLES)
     return book
 
 
-def render(book, *, marks=True, overview=False, full=False, split=True):
+def render(book, *, marks=True, overview=False, full=False, split=True, sheet_names=None):
     info = inspect_workbook(
         book, SourceConfig("books", book.parent, ("*.xlsx",), book.parent), max_text_chars=10000
     )
     return info, export._render_note(
-        info, book.read_bytes(), full, split=split, marks=marks, overview=overview
+        info,
+        book.read_bytes(),
+        full,
+        split=split,
+        marks=marks,
+        overview=overview,
+        sheet_names=sheet_names,
     )
 
 
@@ -517,20 +523,32 @@ def test_parent_rotation_and_flip_locate_nested_members(tmp_path):
     assert "- Image at A1:C3" in result.text
 
 
-def test_all_sheets_in_split_only(tmp_path):
+@pytest.mark.parametrize("state", ["hidden", "veryHidden"])
+def test_drawings_of_hidden_sheets_only_when_selected_and_in_split_only(tmp_path, state):
     from tests.test_export_overview import diagram_book
 
     book = diagram_book(tmp_path / "multi.xlsx", "Example")
     with zipfile.ZipFile(book) as archive:
         workbook = archive.read("xl/workbook.xml").replace(
-            b'<sheet name="Notes"', b'<sheet state="hidden" name="Notes"'
+            b'<sheet name="Notes"', f'<sheet state="{state}" name="Notes"'.encode()
         )
     book.write_bytes(rewrite_package(book.read_bytes(), {"xl/workbook.xml": workbook}))
-    _, result = render(book)
-    lines = result.plan.files["drawings.jsonl"].splitlines()
-    assert [json.loads(line)["sheet"] for line in lines[1:]] == ["Data"] * 3 + ["Notes"] * 3
-    assert result.text.count("- Connector: Over limit? → [Shape]") == 2
-    _, single = render(book, split=False)
+    connector = "- Connector: Over limit? → [Shape]"
+
+    def drawn_sheets(result):
+        lines = result.plan.files["drawings.jsonl"].splitlines()
+        return [json.loads(line)["sheet"] for line in lines[1:]]
+
+    for names in (None, ["Data"]):
+        _, result = render(book, sheet_names=names)
+        assert drawn_sheets(result) == ["Data"] * 3
+        assert result.text.count(connector) == 1
+        assert list(result.plan.sheets.values()) == ["sheets/01_Data.md"]
+    _, selected = render(book, sheet_names=["Notes"])
+    assert drawn_sheets(selected) == ["Data"] * 3 + ["Notes"] * 3
+    assert selected.text.count(connector) == 2
+    assert list(selected.plan.sheets.values()) == ["sheets/01_Data.md", "sheets/02_Notes.md"]
+    _, single = render(book, split=False, sheet_names=["Notes"])
     assert single.plan is None and "drawings.jsonl" not in single.text
     assert not any(sheet.drawing_records for sheet in single.texts.values())
 
