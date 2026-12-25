@@ -382,7 +382,7 @@ uv tool install git+https://github.com/tuckn/tkn_excel_note
 ```
 
 バージョンを確かめます。
-`tkn-excel-note 6.1.0` のように表示されれば、CLI の導入は完了です。
+`tkn-excel-note 6.1.1` のように表示されれば、CLI の導入は完了です。
 
 ```shell
 tkn-excel-note --version

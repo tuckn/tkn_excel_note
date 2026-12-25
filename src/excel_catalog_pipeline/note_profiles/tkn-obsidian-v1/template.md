@@ -3,6 +3,7 @@ type: Excel
 schemaVersion: "4.0.0"
 title: {{ title }}
 description: {{ description }}
+tags: {{ tags }}
 cover: {{ cover }}
 subject: {{ subject }}
 author: {{ author }}
@@ -16,7 +17,6 @@ sourceFullPath: {{ source_full_path }}
 sourceCreated: {{ source_created }}
 sourceModified: {{ source_modified }}
 contextStatus: {{ context_status }}
-tags: {{ tags }}
 created: {{ created }}
 updated: {{ updated }}
 noteId: {{ note_id }}

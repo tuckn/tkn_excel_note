@@ -15,6 +15,7 @@ from excel_catalog_pipeline.note_frontmatter import (
     normalize_frontmatter,
     normalize_note,
     normalize_timestamp,
+    same_note,
 )
 from excel_catalog_pipeline.note_layout import patch_frontmatter
 
@@ -60,7 +61,7 @@ def test_normalization_preserves_body_identity_custom_values_and_is_stable(newli
     assert after["updated"] == "2026-10-04T13:31:15+09:00"
     assert after["sourceCreated"] == "2026-06-21T05:44:56+09:00"
     assert after["description"] == "" and after["tags"] == []
-    assert tuple(after)[:5] == HEAD and tuple(after)[-4:] == TAIL
+    assert tuple(after)[:6] == HEAD and tuple(after)[-3:] == TAIL
     assert after["schemaVersion"] == "4.0.0" and after["type"] == "Excel"
     assert f"---{newline}type: Excel{newline}" in result
     assert 'updated: "2026-10-04T13:31:15+09:00"' in result
@@ -112,6 +113,30 @@ def test_duplicate_keys_are_rejected():
         normalize_note(LEGACY.replace("noteId: fixed-id", "noteId: fixed-id\nnoteId: different"))
 
 
+def test_same_note_ignores_layout_but_not_values_or_body():
+    new = normalize_note(LEGACY)
+    assert "tags: []\n" in new
+    moved = new.replace("tags: []\n", "").replace("created:", "tags: []\ncreated:")
+    unquoted = moved.replace('title: "Example"', "title: Example").replace(
+        'updated: "2026-10-04T13:31:15+09:00"', "updated: 2026-10-04T13:31:15+09:00"
+    )
+    assert new != moved != unquoted
+    assert same_note(new, moved) and same_note(new, unquoted)
+    assert not same_note(new, moved.replace("tags: []", "tags: [mine]"))
+    assert not same_note(new, moved.replace("keep, these", "these, keep").replace("- keep\n- these", "- these\n- keep"))
+    assert not same_note(new, moved + "One more line.\n")
+    assert not same_note(new, "No Frontmatter\n")
+    # Quotes that keep the type for every YAML reader are not optional.
+    needed = normalize_note(
+        LEGACY.replace("custom: [keep, these]", 'custom: "1e3"\ncount: 16\nterms: ["2026-10-11"]')
+    )
+    assert same_note(needed, needed.replace("count: 16", "count: 0x10"))
+    assert not same_note(needed, needed.replace('"1e3"', "1e3"))
+    assert not same_note(needed, needed.replace('"1e3"', "1e3").replace("count: 16", "count: 0x10"))
+    assert '- "2026-10-11"' in needed
+    assert not same_note(needed, needed.replace('- "2026-10-11"', "- 2026-10-11"))
+
+
 def test_ai_patch_uses_same_order_and_preserves_body():
     original = normalize_note(LEGACY)
     result = patch_frontmatter(
@@ -125,7 +150,7 @@ def test_ai_patch_uses_same_order_and_preserves_body():
         },
     )
     after = values(result)
-    assert tuple(after)[-4:] == TAIL
+    assert tuple(after)[-3:] == TAIL
     assert after["contextProfiles"] == ["default-en", "default-ja"]
     assert "# --- Context generation ---\ncontextStatus: current\ncontextProfiles:" in result
     assert after["contextGeneratedAt"] == "2026-10-07T08:01:02+09:00"

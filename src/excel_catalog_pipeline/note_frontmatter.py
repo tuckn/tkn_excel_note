@@ -14,8 +14,8 @@ JST = timezone(timedelta(hours=9))
 SCHEMA_VERSION = "4.0.0"
 # Proper noun: keep the product capitalization. Older notes used "excel".
 NOTE_TYPE = "Excel"
-HEAD = ("type", "schemaVersion", "title", "description", "cover")
-TAIL = ("tags", "created", "updated", "noteId")
+HEAD = ("type", "schemaVersion", "title", "description", "tags", "cover")
+TAIL = ("created", "updated", "noteId")
 GROUPS = (
     ("Workbook metadata", ("subject", "author", "keywords", "categories", "comments")),
     (
@@ -40,9 +40,9 @@ GROUPS = (
 TIMESTAMPS = ("created", "updated", "sourceCreated", "sourceModified", "contextGeneratedAt")
 # Hashes are quoted for every value, not only when a value looks like a number.
 HASHES = ("contextSourceFingerprint",)
-# `type` stays plain (`type: Excel`); the other head values, timestamps and hashes are
-# double-quoted.
-QUOTED = (*(key for key in HEAD if key != "type"), *TIMESTAMPS, *HASHES)
+# `type` stays plain (`type: Excel`); the other single head values, timestamps and hashes
+# are double-quoted.
+QUOTED = (*(key for key in HEAD if key not in ("type", "tags")), *TIMESTAMPS, *HASHES)
 LISTS = (
     "keywords",
     "categories",
@@ -237,6 +237,58 @@ def dump_frontmatter(values: dict[str, Any]) -> str:
         parts.append("# --- Additional properties ---\n" + block(extras))
     parts.append(block(TAIL))
     return "\n\n".join(parts) + "\n"
+
+
+class Unquoted(str):
+    """A plain string that needs quotes: other YAML readers take it as another type."""
+
+    __hash__ = str.__hash__
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, Unquoted) and str(self) == str(other)
+
+    def __ne__(self, other: object) -> bool:
+        return not self == other
+
+
+class LayoutLoader(NoteLoader):
+    """Tell strings that lack needed quotes from the same quoted strings."""
+
+
+def _layout_string(loader: LayoutLoader, node: yaml.ScalarNode) -> str:
+    value = str(loader.construct_scalar(node))
+    resolvers = NoteDumper.yaml_implicit_resolvers.get(value[:1], ())
+    misread = not node.style and any(pattern.match(value) for _, pattern in resolvers)
+    return Unquoted(value) if misread else value
+
+
+LayoutLoader.add_constructor("tag:yaml.org,2002:str", _layout_string)
+
+
+def _layout_values(text: str) -> Any:
+    values = yaml.load(text, Loader=LayoutLoader)
+    if isinstance(values, dict):
+        # Readers of these fields accept timestamps with and without quotes.
+        for key in TIMESTAMPS:
+            if isinstance(values.get(key), str):
+                values[key] = str(values[key])
+    return values
+
+
+def same_note(left: str, right: str) -> bool:
+    """Whether two notes differ at most in how their Frontmatter is written.
+
+    Property order, optional quotes and section comments are layout: a new layout alone
+    must not rewrite a note or move its `updated`. Any value or body difference counts,
+    and so do missing quotes that change the type for some readers (`"1e3"`, or a date
+    outside the timestamp fields).
+    """
+    if left == right:
+        return True
+    first, second = FENCE.match(left), FENCE.match(right)
+    if first is None or second is None or left[first.end() :] != right[second.end() :]:
+        return False
+    return bool(_layout_values(first["yaml"]) == _layout_values(second["yaml"]))
 
 
 def normalize_note(text: str, updates: dict[str, Any] | None = None) -> str:

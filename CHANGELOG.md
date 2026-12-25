@@ -1,7 +1,9 @@
 # Changelog
 
-## Unreleased
+## 6.1.1 - 2026-12-25
 
+- 代理ノートの Frontmatter で、`tags` を `description` の直後に置くようにした（これまでは `created` の直前）。ノートの共通の並びに合わせ、何のノートかを上でまとめて読めるようにするため。項目の名前・値・`schemaVersion` は変わらない。
+- 項目の順番・なくても同じ値として読める引用符・区切りのコメントだけが今の形と違うノートを、変わっていないとみなすようにした。並びを変えただけで全部のノートが書き直され、`updated` が一斉に変わるのを避けるため。既存のノートは、値か本文が変わって書き直すときに新しい並びになる。Obsidian で編集して引用符が外れただけのノートも、書き直さなくなった。
 - README を、AI エージェントに頼む人に向けて組み直した。頼めること、Skill `use-excel-notes` への頼み方と頼んだ後に起きること、CLI の説明、導入と更新の順に並べ、設定項目ごとにどの工程が変わるかを示した。CLI と Skill の動きは変わらない。
 - インストールと更新の手順を、リポジトリを取得せずに済む `uv tool install git+https://github.com/tuckn/tkn_excel_note` に改め、Skill を AI エージェントの置き場所へ写す手順を加えた。
 - README にあった `export` と同期（`pull`・`push`）の詳しい手順を、`docs/guides/export.md` と `docs/guides/sync.md` に移した。README の節へのリンクを保存している場合は、リンク先を変える。

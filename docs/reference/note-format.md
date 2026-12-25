@@ -26,13 +26,13 @@
 | `schemaVersion` | 代理ノートの形式の版。引用符付きの文字列 `"4.0.0"` | ノート更新時 |
 | `title`、`subject`、`author`、`keywords`、`categories`、`comments` | Excel の文書プロパティ。編集すると `push` で Excel へ反映できます。対応は「[メタデータの対応](synchronization.md#メタデータの対応)」を参照してください。 | `pull` / `push` |
 | `description` | ノート全体の概要。Excel には反映しません。 | 利用者 |
+| `tags` | ノートのタグ。空の場合は `[]` | 利用者 |
 | `cover` | カード表示用の画像へのリンク | `pull` |
 | `sourceRoot` | source の ID | `pull` |
 | `sourceFileName` | 入力フォルダからの相対パス。編集すると名前変更・移動の要求になります。 | `pull` |
 | `sourceFullPath` | 元ブックの絶対パス | `pull` |
 | `sourceId` | `<source の ID>:<ブックの固定 ID または相対パス>` | `pull` |
 | `sourceCreated` / `sourceModified` | Excel の作成日時・更新日時 | `pull` |
-| `tags` | ノートのタグ。空の場合は `[]` | 利用者 |
 | `created` / `updated` | ノートの作成日時・更新日時。旧 `date` は値を引き継いで `created` に変換 | ノート更新時 |
 | `noteId` | ノートの識別子（UUID）。作成後は変わりません。 | 作成時のみ |
 | `contextStatus` | AI の説明の状態。値の意味は「[説明の状態](../guides/sheet-content.md#説明の状態)」を参照してください。 | `pull` |
@@ -57,18 +57,19 @@
 通常の `pull` では値を保持し、次回の `pull --context` ではキャッシュを利用する場合も生成記録から更新します。
 生成記録が欠けている説明の profile は推測しません。AI による説明を生成していない新規ノートには追加しません。
 
-先頭は `type → schemaVersion → title → description → cover`、末尾は `tags → created → updated → noteId` に固定します。
+先頭は `type → schemaVersion → title → description → tags → cover`、末尾は `created → updated → noteId` に固定します。
 中央は、文書情報（`subject`、`author`、`keywords`、`categories`、`comments`）、元ファイルの識別・所在（`sourceId`、`sourceRoot`、`sourceFileName`、`sourceFullPath`）、元ファイルの日時、AI生成情報の順です。
 AI生成情報は `contextStatus → contextProfiles → contextAnalyzedSheets → contextOmittedSheets → contextStaleSheets → contextUnverifiedSheets → contextSourceFingerprint → contextGeneratedAt` の順で、存在する項目だけを出力します。
 階層構造を追加せず、空行とコメントで区切ります。終端の `---` と本文の間には空行を入れます。
 通常の取り込み・書き戻しによるノート更新・AI生成後の更新で、同じ並びと日時形式を使います。
+項目の順番・なくても同じ値として読める引用符・区切りのコメントだけが今の形と違うノートは、変わっていないとみなし、書き直しません。値か本文が変わって書き直すときに、今の形になります。
 
 日時は `"2026-06-21T05:44:56+09:00"` のように、ダブルクォート付き・日本時間・秒単位に統一します。
 UTCなどは同じ瞬間の日本時間に変換し、小数秒は省略します。時刻不明の日付だけの値は維持します。
 タイムゾーンがない日時、不正な日時、値の異なる `date` と `created` の併存はエラーにし、推測で補完しません。
 空文字列は `""`、空配列は `[]` です。
 `type` は引用符なしの `type: Excel` と書きます。
-`type` 以外の先頭4項目・日時・ハッシュ値（`contextSourceFingerprint`）・Obsidianリンクは、値によらずダブルクォートで囲みます。`sourceFullPath` はシングルクォートで囲みます。
+`schemaVersion`・`title`・`description`・`cover`・日時・ハッシュ値（`contextSourceFingerprint`）・Obsidianリンクは、値によらずダブルクォートで囲みます。`sourceFullPath` はシングルクォートで囲みます。
 その他の文字列は引用符なしで書き、`yes`・`1.0`・`1e3`・`2026-10-11`・`[x]` のように、YAML 1.1 または 1.2 で真偽値・数値・日付・YAMLの構文として読まれる値だけをダブルクォートで囲みます。
 引用符が必要な値のうち、バックスラッシュを含むものは、エスケープとして解釈されないようシングルクォートで囲みます。
 `description` はノートの概要、`comments` はExcelの文書プロパティであり、別々に保持します。

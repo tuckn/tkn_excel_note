@@ -48,6 +48,7 @@ from .description_cache import DescriptionCache
 from .discovery import is_source_path_in_scope
 from .generation import reference_provenance
 from .models import ContextConfig, SourceConfig
+from .note_frontmatter import same_note
 from .note_layout import patch_frontmatter
 from .paths import is_inside, real_path, state_root
 from .shared_read import read_shared
@@ -1210,7 +1211,7 @@ def _build_overview(
                 "contextUnverifiedSheets": [],
             },
         )
-        if text == original.decode("utf-8-sig"):
+        if same_note(text, original.decode("utf-8-sig")):
             return
         # Retired blocks or the omitted list change the note, so report it as a change.
         result["status"] = "would-refresh" if dry_run else "refreshed"
@@ -1373,7 +1374,7 @@ def _build_overview(
         raise ContextError(
             "Proxy note changed during generation; workbook overview was not applied"
         )
-    if encoded != original:
+    if not same_note(text, original.decode("utf-8-sig")):
         text = patch_frontmatter(text, {"updated": utc_now()})
         encoded = (b"\xef\xbb\xbf" if original.startswith(b"\xef\xbb\xbf") else b"") + text.encode(
             "utf-8"

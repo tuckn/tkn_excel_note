@@ -538,6 +538,29 @@ def test_individual_profile_names_survive_later_sheet_pulls(setup):
     assert read_note(output).frontmatter["contextProfiles"] == ["default-ja"]
 
 
+def test_an_older_property_order_alone_never_rewrites_a_note(setup, capsys):
+    _, book, output, calls = setup
+    assert pull(book, output, "--context") == 0
+    text = output.read_bytes().decode("utf-8")
+    newline = "\r\n" if "\r\n" in text else "\n"
+    tags = "tags: []" + newline
+    assert text.count(tags) == 1
+    older = text.replace(tags, "").replace("created:", tags + "created:", 1)
+    output.write_bytes(older.encode("utf-8"))
+    for options in ((), ("--context",), ("--dry-run",), ("--context", "--dry-run")):
+        capsys.readouterr()
+        assert pull(book, None, *options) == 0
+        assert json.loads(capsys.readouterr().out)["changed"] == 0
+        assert output.read_bytes().decode("utf-8") == older
+    assert len(calls) == 2
+    # A real change writes the note in the current order.
+    change_cell(book)
+    assert pull(book) == 0
+    keys = list(read_note(output).frontmatter)
+    assert keys[:6] == ["type", "schemaVersion", "title", "description", "tags", "cover"]
+    assert keys[-3:] == ["created", "updated", "noteId"]
+
+
 def test_cached_context_backfills_profiles_without_regenerating(setup):
     _, book, output, calls = setup
     assert pull(book, output, "--context") == 0

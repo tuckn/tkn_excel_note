@@ -46,6 +46,7 @@ from .models import (
     SourceConfig,
     WorkbookInfo,
 )
+from .note_frontmatter import same_note
 from .paths import real_path, state_path, state_root
 from .state import find_entry, load_state, make_entry, replace_entry, save_state, state_key
 from .sync import (
@@ -485,7 +486,10 @@ def run_pull(
             ):
                 pull_fields.append("cover")
             changed = (
-                preview != current_text or rename_needed or cover.asset_changed or cover.planned
+                not same_note(preview, current_text)
+                or rename_needed
+                or cover.asset_changed
+                or cover.planned
             )
             status = "unchanged"
             if direction_fields(decisions, "push") and not pull_fields and not changed:
