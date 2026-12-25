@@ -135,6 +135,10 @@ def test_same_note_ignores_layout_but_not_values_or_body():
     assert not same_note(needed, needed.replace('"1e3"', "1e3").replace("count: 16", "count: 0x10"))
     assert '- "2026-10-11"' in needed
     assert not same_note(needed, needed.replace('- "2026-10-11"', "- 2026-10-11"))
+    # A value that contains itself falls back to comparing the text, without an error.
+    cyclic = LEGACY.replace("custom: [keep, these]", "custom: &loop [*loop]")
+    assert same_note(cyclic, cyclic)
+    assert not same_note(cyclic, cyclic.replace("*loop]", "*loop ]"))
 
 
 def test_ai_patch_uses_same_order_and_preserves_body():

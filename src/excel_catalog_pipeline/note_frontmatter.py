@@ -288,7 +288,11 @@ def same_note(left: str, right: str) -> bool:
     first, second = FENCE.match(left), FENCE.match(right)
     if first is None or second is None or left[first.end() :] != right[second.end() :]:
         return False
-    return bool(_layout_values(first["yaml"]) == _layout_values(second["yaml"]))
+    try:
+        return bool(_layout_values(first["yaml"]) == _layout_values(second["yaml"]))
+    except RecursionError:
+        # A value that contains itself (`&a [*a]`) cannot be compared: the texts differ.
+        return False
 
 
 def normalize_note(text: str, updates: dict[str, Any] | None = None) -> str:
